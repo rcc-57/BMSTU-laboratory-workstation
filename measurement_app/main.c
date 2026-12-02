@@ -21,9 +21,15 @@ static void glfw_error(int code, const char *description)
 
 int main(int argc, char **argv)
 {
-    bool smoke_test = argc == 2 && strcmp(argv[1], "--smoke-test") == 0;
-    if (argc > 1 && !smoke_test) {
-        fprintf(stderr, "Usage: %s [--smoke-test]\n", argv[0]);
+    bool smoke_test = argc > 1 && strcmp(argv[1], "--smoke-test") == 0;
+    int arg = smoke_test ? 2 : 1;
+    const char *comparison_port = NULL;
+    if (argc == arg + 2 && strcmp(argv[arg], "--compare-display") == 0) {
+        comparison_port = argv[arg + 1];
+        arg += 2;
+    }
+    if (argc != arg) {
+        fprintf(stderr, "Usage: %s [--smoke-test] [--compare-display COM3]\n", argv[0]);
         return 1;
     }
     glfwSetErrorCallback(glfw_error);
@@ -32,12 +38,15 @@ int main(int argc, char **argv)
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-    GLFWwindow *window = glfwCreateWindow(1000, 920, "Measurement Instrument Control", NULL, NULL);
+    const char *title = comparison_port ? "AKIP-2205 - Display Comparison" : "Measurement Instrument Control";
+    GLFWwindow *window = glfwCreateWindow(comparison_port ? 560 : 1000, comparison_port ? 250 : 920,
+                                         title, NULL, NULL);
     if (!window) {
         glfwTerminate();
         return 1;
     }
-    glfwSetWindowSizeLimits(window, 760, 780, GLFW_DONT_CARE, GLFW_DONT_CARE);
+    glfwSetWindowSizeLimits(window, comparison_port ? 400 : 760, comparison_port ? 200 : 780,
+                            GLFW_DONT_CARE, GLFW_DONT_CARE);
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
     printf("OpenGL: %s\n", (const char *)glGetString(GL_VERSION));
@@ -60,14 +69,21 @@ int main(int argc, char **argv)
 
     /* Static storage keeps history/log buffers off the limited Windows stack. */
     static InstrumentState instrument;
-    instrument_ui_init(&instrument);
+    AkipDevice *device = &instrument.device;
+    if (comparison_port) {
+        akip_device_init(device);
+        if (!smoke_test) akip_device_connect(device, comparison_port, false, glfwGetTime());
+    } else instrument_ui_init(&instrument);
     unsigned frames = 0;
     int result = 0;
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         if (glfwWindowShouldClose(window)) break;
         double now = glfwGetTime();
-        akip_device_tick(&instrument.device, now);
+        AkipConnection before_tick = device->connection;
+        akip_device_tick(device, now);
+        if (comparison_port && before_tick == AKIP_CONNECTING && device->connection == AKIP_ONLINE)
+            akip_device_start(device, now);
         int width, height;
         glfwGetFramebufferSize(window, &width, &height);
         if (width == 0 || height == 0) {
@@ -77,7 +93,8 @@ int main(int argc, char **argv)
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         igNewFrame();
-        instrument_ui_draw(&instrument, now);
+        if (comparison_port) instrument_ui_draw_comparison(device, comparison_port, now);
+        else instrument_ui_draw(&instrument, now);
         igRender();
         glViewport(0, 0, width, height);
         glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
@@ -92,10 +109,11 @@ int main(int argc, char **argv)
         ++frames;
         /* Exercise resize/event processing and the normal cleanup path.
          * This test never changes measurement state. */
-        if (smoke_test && frames == 30) glfwSetWindowSize(window, 800, 820);
+        if (smoke_test && frames == 30)
+            glfwSetWindowSize(window, comparison_port ? 480 : 800, comparison_port ? 230 : 820);
         if (smoke_test && frames == 120) glfwSetWindowShouldClose(window, GLFW_TRUE);
     }
-    akip_device_disconnect(&instrument.device);
+    akip_device_disconnect(device);
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     igDestroyContext(NULL);

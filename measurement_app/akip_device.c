@@ -13,6 +13,7 @@ typedef struct {
     HANDLE port;
     OVERLAPPED read, write;
     bool reading, writing;
+    bool periodic_read, waiting_for_late_read;
     uint8_t input[256], output[8];
     DWORD output_size;
 } Transport;
@@ -121,7 +122,11 @@ static bool send_command(AkipDevice *d, AkipCommand command, double now)
     }
     d->pending_command = command;
     d->deadline = now + (command == AKIP_COMMAND_RESET ? 5.0 : 2.0);
-    if (command == AKIP_COMMAND_READ) d->next_read = now + d->interval;
+    if (command == AKIP_COMMAND_READ) {
+        t->periodic_read = d->acquiring;
+        t->waiting_for_late_read = false;
+        d->next_read = now + d->interval;
+    }
     hex_text(d->tx_hex, sizeof(d->tx_hex), t->output, t->output_size);
     if (command != AKIP_COMMAND_READ || !d->acquiring)
         log_message(d, "TX %s: %s", command == AKIP_COMMAND_ONLINE ? "ONL" :
@@ -219,6 +224,7 @@ static void accept_event(AkipDevice *d, const AkipEvent *e, double now)
         snprintf(d->status, sizeof(d->status), "Online: ACK received (model not identified)");
         log_message(d, "RX ACK: %s. Read once to verify measurements against the meter.", d->rx_hex);
     } else if (e->kind == AKIP_READING && d->pending_command == AKIP_COMMAND_READ) {
+        d->connection = AKIP_ONLINE;
         if (d->history_function != e->reading.function ||
             strcmp(d->history_unit, e->reading.si_unit) != 0) {
             akip_device_clear_history(d);
@@ -240,19 +246,19 @@ static void accept_event(AkipDevice *d, const AkipEvent *e, double now)
             log_message(d, "RX RD: %s %s %s", d->reading.mode, d->reading.value[0], d->reading.unit);
     } else if (e->kind == AKIP_NAK && d->pending_command) {
         AkipCommand rejected_command = d->pending_command;
-        log_message(d, "RX NAK: command %s rejected; acquisition stopped.",
-                    rejected_command == AKIP_COMMAND_ONLINE ? "ONL" :
-                    rejected_command == AKIP_COMMAND_RESET ? "RST" : "RD?");
-        bool handshake = rejected_command != AKIP_COMMAND_READ;
+        const char *name = rejected_command == AKIP_COMMAND_ONLINE ? "ONL" :
+                           rejected_command == AKIP_COMMAND_RESET ? "RST" : "RD?";
+        log_message(d, "RX NAK: command %s rejected; acquisition stopped.", name);
+        if (rejected_command == AKIP_COMMAND_READ)
+            log_message(d, "For RD NAK: leave memory/record-browsing mode on the meter.");
+        bool handshake = d->connection == AKIP_CONNECTING || rejected_command == AKIP_COMMAND_RESET;
         d->pending_command = 0;
         d->acquiring = false;
         if (handshake) {
             release_transport(d);
             d->connection = AKIP_ERROR;
-            snprintf(d->status, sizeof(d->status), "%s rejected (NAK)",
-                     rejected_command == AKIP_COMMAND_RESET ? "RST" : "ONL");
+            snprintf(d->status, sizeof(d->status), "%s rejected (NAK)", name);
         } else {
-            log_message(d, "For RD NAK: leave memory/record-browsing mode on the meter.");
             add_sample(d, now, false, 0);
             snprintf(d->status, sizeof(d->status), "Online; RD rejected (NAK); last reading is historical");
         }
@@ -306,13 +312,47 @@ void akip_device_tick(AkipDevice *d, double now)
         if (!d->transport) return;
     }
     if (d->pending_command && now >= d->deadline) {
+        bool periodic_timeout = d->pending_command == AKIP_COMMAND_READ && t->periodic_read && !t->writing;
+        if (periodic_timeout && !t->waiting_for_late_read) {
+            /* Keep this request pending while giving a delayed answer time
+             * to arrive. RD frames have no request identifier. */
+            t->waiting_for_late_read = true;
+            d->deadline = now + 0.4;
+            return;
+        }
         ++d->timeouts;
         log_message(d, "Response timeout (%u). Last TX: %s; last RX: %s", d->timeouts, d->tx_hex, d->rx_hex);
-        /* Close instead of issuing a new request: the protocol has no sequence
-         * number, so a delayed reply must not be mistaken for a new sample. */
+        /* An already online meter can skip the ONL ACK and still answer RD?.
+         * A delayed ONL ACK cannot be mistaken for an RD frame. */
+        if (d->pending_command == AKIP_COMMAND_ONLINE && !t->writing) {
+            d->pending_command = AKIP_COMMAND_NONE;
+            snprintf(d->status, sizeof(d->status), "No ONL ACK; checking for an RD response");
+            log_message(d, "Checking whether the instrument is already online.");
+            send_command(d, AKIP_COMMAND_READ, now);
+            return;
+        }
+        if (periodic_timeout) {
+            const unsigned max_timeouts = 3;
+            add_sample(d, now, false, 0);
+            d->break_before_next = false;
+            if (!d->acquiring || d->timeouts < max_timeouts) {
+                d->pending_command = AKIP_COMMAND_NONE;
+                d->next_read = now + d->interval;
+                if (d->acquiring) {
+                    snprintf(d->status, sizeof(d->status), "Online: missed RD response (%u/%u); retrying acquisition",
+                             d->timeouts, max_timeouts);
+                    log_message(d, "%s", d->status);
+                } else {
+                    snprintf(d->status, sizeof(d->status), "Online: acquisition stopped after a missed RD response");
+                }
+                return;
+            }
+        }
         release_transport(d);
         d->connection = AKIP_ERROR;
-        snprintf(d->status, sizeof(d->status), "Response timeout; disconnected. Check port/cable/CRLF setting.");
+        snprintf(d->status, sizeof(d->status), "%s", periodic_timeout
+                 ? "Acquisition stopped after repeated RD timeouts. Connect to restart."
+                 : "Response timeout; disconnected. Check port/cable/CRLF setting.");
         return;
     }
     if (d->connection == AKIP_RESETTING && !d->pending_command && now >= d->next_read) {
@@ -347,6 +387,7 @@ void akip_device_start(AkipDevice *d, double now)
     /* Also break on resume if a final in-flight response arrived after Stop. */
     if (d->history_count) d->break_before_next = true;
     d->acquiring = true;
+    d->timeouts = 0;
     d->next_read = now;
     log_message(d, "Acquisition started (interval %.2f s).", (double)d->interval);
 }

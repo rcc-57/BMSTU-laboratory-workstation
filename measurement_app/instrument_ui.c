@@ -92,15 +92,51 @@ static void measurement_history(AkipDevice *d)
     if (igButton("Clear history", (ImVec2){0, 0})) akip_device_clear_history(d);
 }
 
-void instrument_ui_draw(InstrumentState *s, double now)
+static bool begin_instrument_view(const char *title)
 {
-    AkipDevice *d = &s->device;
     ImGuiViewport *viewport = igGetMainViewport();
     igSetNextWindowPos(viewport->WorkPos, ImGuiCond_Always, (ImVec2){0, 0});
     igSetNextWindowSize(viewport->WorkSize, ImGuiCond_Always);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
-    if (igBegin("Measurement Instrument Control", NULL, flags)) {
+    return igBegin(title, NULL, flags);
+}
+
+void instrument_ui_draw_comparison(AkipDevice *d, const char *port, double now)
+{
+    if (begin_instrument_view("Display comparison")) {
+        igTextDisabled("%s  |  %.2f s poll", port, (double)d->interval);
+        igSpacing();
+
+        char display[48] = "--";
+        if (d->has_reading && d->acquiring && !d->timeouts) {
+            /* Keep the display digits and decimal point received from the meter. */
+            snprintf(display, sizeof(display), "%s %s",
+                     d->reading.overload ? "OL" : d->reading.value[0], d->reading.unit);
+        }
+        igPushFont(NULL, 44.0f);
+        float remaining = igGetContentRegionAvail().x - igCalcTextSize(display, NULL, false, 0).x;
+        if (remaining > 0) igSetCursorPosX(igGetCursorPos().x + remaining * 0.5f);
+        igTextUnformatted(display, NULL);
+        igPopFont();
+
+        if (d->has_reading)
+            igTextDisabled("%s  |  %u readings  |  Updated %.1f s ago",
+                           d->reading.mode, d->received, now - d->last_read_time);
+        if (!d->acquiring || d->timeouts || !d->has_reading)
+            igTextWrapped("%s", d->status);
+        if (!d->acquiring && d->connection != AKIP_CONNECTING && igButton("Retry", (ImVec2){0, 0})) {
+            if (d->connection == AKIP_ONLINE) akip_device_start(d, now);
+            else akip_device_connect(d, port, false, now);
+        }
+    }
+    igEnd();
+}
+
+void instrument_ui_draw(InstrumentState *s, double now)
+{
+    AkipDevice *d = &s->device;
+    if (begin_instrument_view("Measurement Instrument Control")) {
         igTextUnformatted("Measurement Instrument Control", NULL);
         const char *instruments[] = {"AKIP-2205 Digital Multimeter"};
         igSetNextItemWidth(320);

@@ -16,5 +16,6 @@ typedef struct {
 
 void instrument_ui_init(InstrumentState *state);
 void instrument_ui_draw(InstrumentState *state, double now);
+void instrument_ui_draw_comparison(AkipDevice *device, const char *port, double now);
 
 #endif

@@ -1,4 +1,4 @@
-/* Synthetic byte fixtures test the decoder only. They never enter the GUI. */
+/* Recorded and synthetic byte fixtures test the decoder without a device. */
 #include "akip_protocol.h"
 #include <math.h>
 #include <stdio.h>
@@ -95,6 +95,10 @@ int main(void)
     CHECK(feed(&parser, frame + 14, 17, &event) == 1 && event.kind == AKIP_READING);
     CHECK(fabs(event.reading.si_value - 1.2345) < 1e-10);
     CHECK(event.size == 29);
+    const uint8_t resistance_overrange[] = "#RD096+FFFFFF6+00.0006+00.000\r";
+    CHECK(feed(&parser, resistance_overrange, sizeof(resistance_overrange) - 1, &event) == 1);
+    CHECK(event.kind == AKIP_READING && event.reading.function == 9 && event.reading.range[0] == 6 &&
+          event.reading.overload && !event.reading.numeric);
     uint8_t spaced[32] = {'#', 'R', 'D', ' '};
     memcpy(spaced + 4, frame + 3, 26); spaced[30] = '\r'; spaced[31] = '\n';
     CHECK(feed(&parser, spaced, sizeof(spaced), &event) == 1 && event.kind == AKIP_READING);

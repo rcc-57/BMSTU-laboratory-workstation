@@ -128,7 +128,9 @@ bool akip_decode(const uint8_t *data, size_t size, AkipReading *r)
     if (range < 0 || range > max_range) return false;
     snprintf(r->unit, sizeof(r->unit), "%s", unit);
     snprintf(r->si_unit, sizeof(r->si_unit), "%s", si);
-    r->overload = memcmp(r->value[0], "FFFFFFF", 7) == 0;
+    /* The wired meter also reports resistance overrange as +FFFFFF. */
+    r->overload = memcmp(r->value[0], "FFFFFFF", 7) == 0 ||
+                  memcmp(r->value[0], "+FFFFFF", 7) == 0;
     double number = 0;
     if (!r->overload && !decimal(r->value[0], &number)) return false;
     r->numeric = !r->overload && known;
