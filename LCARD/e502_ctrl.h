@@ -23,9 +23,12 @@ typedef struct {
     t_x502_info dev_info;                            /* Постоянная информация о модуле */
     bool is_connected;                               /* Статус соединения */
     bool config_dirty;                               /* Флаг: настройки изменены, но еще не переданы через X502_Configure */
+    bool stream_running;                             /* Флаг активного синхронного потока сбора АЦП */
     uint32_t lch_count;                              /* Количество активных логических каналов */
     E502_ChannelConfig lch_cfg[STAND_MAX_CHANNELS];  /* Текущая конфигурация логической таблицы */
     uint32_t pullups_mask;                           /* Маска подтягивающих резисторов */
+    double adc_freq_acq;                             /* Частота сбора АЦП (f_acq), Гц */
+    double adc_freq_frame;                           /* Частота кадров АЦП (f_frame), Гц */
     double dac_volts[2];                             /* Последние установленные напряжения на ЦАП1 и ЦАП2 */
     int32_t last_error;                              /* Код последней ошибки библиотеки */
     uint32_t init_magic;                             /* Маркер инициализации для защиты от мусора на стеке */
@@ -166,6 +169,20 @@ int E502_StandConfigChannel(E502_StandDevice *dev, uint32_t lch, uint32_t phy_ch
 int E502_StandSetPullups(E502_StandDevice *dev, uint32_t pullups_mask);
 
 /**
+ * @brief Задаёт частоту сбора АЦП и частоту следования кадров (опроса логических каналов).
+ *
+ * Вызывает X502_SetAdcFreq() для расчёта делителя частоты и межкадровой задержки,
+ * сохраняет фактически установленные значения в dev->adc_freq_acq и dev->adc_freq_frame
+ * и выставляет флаг dev->config_dirty = true (требуется E502_StandApplyConfig).
+ *
+ * @param[in,out] dev      Указатель на контекст устройства (не NULL).
+ * @param[in]     f_acq    Желаемая частота преобразований АЦП, Гц (> 0, например 2000000.0).
+ * @param[in]     f_frame  Желаемая частота кадров (на канал), Гц (> 0, например 1000.0).
+ * @return X502_ERR_OK (0) при успехе, X502_ERR_DEVICE_NOT_OPENED или X502_ERR_INVALID_ADC_FREQ_DIV.
+ */
+int E502_StandSetAdcFreq(E502_StandDevice *dev, double f_acq, double f_frame);
+
+/**
  * @brief Транзакционно записывает текущую конфигурацию каналов и подтяжек в регистры ПЛИС (FPGA) модуля.
  *
  * Выполняет полную последовательность настройки в соответствии с документацией L-Card:
@@ -202,6 +219,39 @@ int E502_StandApplyConfig(E502_StandDevice *dev);
  * @return X502_ERR_OK (0) при успешном чтении кадра, либо отрицательный код ошибки X502_ERR_*.
  */
 int E502_StandReadAdcFrame(E502_StandDevice *dev, double *volts_buf, uint32_t tout_ms);
+
+/**
+ * @brief Запускает непрерывный синхронный поток сбора АЦП (X502_STREAM_ADC).
+ *
+ * При необходимости применяет конфигурацию ПЛИС, разрешает поток АЦП и запускает
+ * аппаратно-синхронизированный сбор с точной частотой dev->adc_freq_frame.
+ *
+ * @param[in,out] dev  Указатель на контекст подключённого устройства (не NULL).
+ * @return X502_ERR_OK (0) при успехе, либо код ошибки X502_ERR_*.
+ */
+int E502_StandStreamStart(E502_StandDevice *dev);
+
+/**
+ * @brief Останавливает активный синхронный поток сбора АЦП.
+ *
+ * @param[in,out] dev  Указатель на контекст устройства.
+ * @return X502_ERR_OK (0) при успехе, либо код ошибки X502_ERR_*.
+ */
+int E502_StandStreamStop(E502_StandDevice *dev);
+
+/**
+ * @brief Считывает порцию данных из активного синхронного потока АЦП и переводит в Вольты.
+ *
+ * @param[in,out] dev         Указатель на контекст устройства (не NULL).
+ * @param[out]    raw_buf     Временный буфер сырых слов размером не менее max_words.
+ * @param[out]    volts_buf   Выходной буфер напряжений (Вольт) размером не менее max_words.
+ * @param[in]     max_words   Максимальное число слов для чтения (кратное числу каналов).
+ * @param[in]     tout_ms     Таймаут ожидания данных, мс.
+ * @param[out]    out_values  Количество полученных отсчётов типа double в volts_buf.
+ * @return X502_ERR_OK (0) при успехе, либо отрицательный код ошибки X502_ERR_*.
+ */
+int E502_StandStreamRead(E502_StandDevice *dev, uint32_t *raw_buf, double *volts_buf,
+                         uint32_t max_words, uint32_t tout_ms, uint32_t *out_values);
 
 /**
  * @brief Устанавливает постоянное напряжение на выбранном выходе двухканального ЦАП.

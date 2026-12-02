@@ -167,11 +167,85 @@ static void test_synthetic_signals_and_dsp(void) {
            sqrt(err_no_avg / 50.0), sqrt(err_avg128 / 50.0));
 }
 
+static void test_adc_frequency_control(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+
+    /* Ошибка при вызове без подключения */
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, 500.0) == X502_ERR_DEVICE_NOT_OPENED);
+    assert(dev.last_error == X502_ERR_DEVICE_NOT_OPENED);
+
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+
+    /* Проверка некорректных значений частоты */
+    assert(E502_StandSetAdcFreq(&dev, 0.0, 1000.0) == X502_ERR_INVALID_ADC_FREQ_DIV);
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, -50.0) == X502_ERR_INVALID_ADC_FREQ_DIV);
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, NAN) == X502_ERR_INVALID_ADC_FREQ_DIV);
+    assert(E502_StandSetAdcFreq(&dev, INFINITY, 1000.0) == X502_ERR_INVALID_ADC_FREQ_DIV);
+
+    /* Устанавливаем f_frame = 2000 Гц (шаг 0.5 мс) на синусоиде 250 Гц, A = 4.0 В */
+    E502_SimSetPhySignal(0, E502_SIM_WAVE_SINE, 4.0, 250.0, 0.0, 0.0);
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, 2000.0) == X502_ERR_OK);
+    assert(dev.config_dirty == true);
+    assert(fabs(dev.adc_freq_frame - 2000.0) < 0.1);
+    assert(E502_StandApplyConfig(&dev) == X502_ERR_OK);
+    assert(dev.config_dirty == false);
+
+    double v = 0.0;
+    /* Кадр 0: t = 0.0000 с -> sin(0) = 0 */
+    assert(E502_StandReadAdcFrame(&dev, &v, 500) == X502_ERR_OK);
+    assert(fabs(v - 0.0) < 0.01);
+    /* Кадр 1: t = 0.0005 с = T/8 -> 4.0 * sin(pi/4) = 2.8284 В */
+    assert(E502_StandReadAdcFrame(&dev, &v, 500) == X502_ERR_OK);
+    assert(fabs(v - 4.0 * sin(3.14159265358979323846 / 4.0)) < 0.05);
+
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_adc_frequency_control\n");
+}
+
+static void test_streaming_pipeline(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+
+    uint32_t raw[64];
+    double volts[64];
+    uint32_t out_vals = 0;
+
+    assert(E502_StandStreamStart(&dev) == X502_ERR_DEVICE_NOT_OPENED);
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+    assert(E502_StandSetChannelCount(&dev, 2) == X502_ERR_OK);
+    assert(E502_StandConfigChannel(&dev, 0, 0, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 1) == X502_ERR_OK);
+    assert(E502_StandConfigChannel(&dev, 1, 1, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 1) == X502_ERR_OK);
+
+    E502_SimSetPhySignal(0, E502_SIM_WAVE_SINE, 4.0, 250.0, 0.0, 0.0);
+    E502_SimSetPhySignal(1, E502_SIM_WAVE_DC,   0.0,   0.0, 2.5, 0.0);
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, 1000.0) == X502_ERR_OK);
+
+    assert(E502_StandStreamStart(&dev) == X502_ERR_OK);
+    assert(dev.stream_running == true);
+    assert(E502_StandStreamRead(&dev, raw, volts, 8, 50, &out_vals) == X502_ERR_OK);
+    assert(out_vals == 8);
+    /* Кадр 0: CH0=0.0, CH1=2.5; Кадр 1 (t=1ms): CH0=4.0, CH1=2.5 */
+    assert(fabs(volts[0] - 0.0) < 0.01);
+    assert(fabs(volts[1] - 2.5) < 0.01);
+    assert(fabs(volts[2] - 4.0) < 0.05);
+    assert(fabs(volts[3] - 2.5) < 0.01);
+
+    assert(E502_StandStreamStop(&dev) == X502_ERR_OK);
+    assert(dev.stream_running == false);
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_streaming_pipeline\n");
+}
+
 int main(void) {
     printf("=== Running E-502 Stand Unit & Synthetic Signal Tests ===\n");
     test_lifecycle_and_leaks();
     test_bounds_and_error_integrity();
     test_synthetic_signals_and_dsp();
+    test_adc_frequency_control();
+    test_streaming_pipeline();
     printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }
