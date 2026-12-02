@@ -99,6 +99,18 @@
 #define ID_SPEC_CMB_SCALE   305
 #define ID_SPEC_CHK_DC      306
 #define ID_SPEC_BTN_RESET3D 307
+#define ID_SPEC_CMB_CH_OUT  308
+#define ID_SPEC_CMB_AVG     309
+#define ID_SPEC_BTN_RST_AVG 310
+#define ID_SPEC_CMB_FSCALE  311
+#define ID_SPEC_EDT_FMIN    312
+#define ID_SPEC_EDT_FMAX    313
+#define ID_SPEC_CHK_AUTOY   314
+#define ID_SPEC_EDT_YMIN    315
+#define ID_SPEC_EDT_YMAX    316
+#define ID_SPEC_BTN_APPLY   317
+#define ID_SPEC_BTN_AUTO    318
+#define ID_SPEC_CHK_UNWRAP  319
 
 #define ID_TIMER_ACQ        1
 #define ID_TIMER_SELFTEST   2
@@ -106,7 +118,9 @@
 #define WM_APP_NEW_FRAMES   (WM_APP + 1)
 #define WM_APP_ACQ_ERROR    (WM_APP + 2)
 
-#define SCOPE_HISTORY_LEN    2400
+#define SCOPE_HISTORY_LEN    32768
+#define SPEC_HISTORY_LEN     32768
+#define SPEC_TOOLBAR_H       68
 #define SCOPE_DEFAULT_WINDOW 240.0
 #define SCOPE_STATS_LEN      240
 #define MAX_VISIBLE_TRACES   8
@@ -162,11 +176,14 @@ static POINT  g_drag_start_pt = {0, 0};
 static double g_drag_start_x_offs = 0.0;
 static double g_drag_start_y_offs = 0.0;
 
-/* Кольцевой буфер истории отсчетов для осциллографа */
+/* Кольцевой буфер истории отсчетов для осциллографа и расширенный буфер для анализатора спектра / АЧХ-ФЧХ */
 static double g_trace_buf[STAND_MAX_CHANNELS][SCOPE_HISTORY_LEN];
+static double g_spec_buf[STAND_MAX_CHANNELS][SPEC_HISTORY_LEN];
 static double g_last_frame[STAND_MAX_CHANNELS];
 static uint32_t g_trace_head = 0;
 static uint32_t g_trace_count = 0;
+static uint32_t g_spec_head = 0;
+static uint32_t g_spec_count = 0;
 static uint64_t g_trace_seq = 0;
 
 /* Дескрипторы элементов управления */
@@ -191,21 +208,48 @@ static HWND hLblScopeInfo, hBtnScopeReset, hBtnSpectrum;
 static HWND hLblLang, hCmbLang, hBtnHelpDlg, hBtnHelpHtml;
 static HWND hListChannels;
 static HWND hSpecWnd = NULL;
-static HWND hSpecLblCh, hSpecCmbCh, hSpecLblMode, hSpecCmbMode;
+static HWND hSpecLblCh, hSpecCmbCh, hSpecLblChOut, hSpecCmbChOut, hSpecLblMode, hSpecCmbMode;
 static HWND hSpecLblFft, hSpecCmbFft, hSpecLblWin, hSpecCmbWin;
-static HWND hSpecLblScale, hSpecCmbScale, hSpecChkDc, hSpecBtnReset3D;
+static HWND hSpecLblAvg, hSpecCmbAvg, hSpecBtnResetAvg, hSpecBtnReset3D;
+static HWND hSpecLblScale, hSpecCmbScale, hSpecLblFScale, hSpecCmbFScale;
+static HWND hSpecLblFMin, hSpecEdtFMin, hSpecLblFMax, hSpecEdtFMax;
+static HWND hSpecChkAutoY, hSpecLblYMin, hSpecEdtYMin, hSpecLblYMax, hSpecEdtYMax;
+static HWND hSpecBtnApplyScale, hSpecBtnAutoScale, hSpecChkDc, hSpecChkUnwrap;
 static uint32_t g_spec_ch = 0;
-static int g_spec_mode = 0;      /* 0 = 2D Спектр (FFT), 1 = 3D Спектрограмма */
-static int g_spec_fft_idx = 2;   /* 0=64, 1=128, 2=256, 3=512, 4=1024, 5=2048 */
-static int g_spec_win_type = 0;  /* 0=Hann, 1=Hamming, 2=Blackman, 3=Rect */
-static int g_spec_scale_db = 0;  /* 0=Linear (V), 1=Log (dB) */
+static uint32_t g_spec_ch_out = 1;
+static int g_spec_mode = 0;      /* 0 = 2D Спектр (FFT), 1 = 3D Спектрограмма, 2 = АЧХ и ФЧХ (Боде) */
+static int g_spec_fft_idx = 3;   /* 0=64, 1=128, 2=256, 3=512, 4=1024, 5=2048, 6=4096, 7=8192, 8=16384 */
+static int g_spec_win_type = 0;  /* 0=Hann, 1=Hamming, 2=Blackman, 3=Rect, 4=Flat-Top */
+static int g_spec_scale_mode = 2;/* 0=Amp(V), 1=Amp(dBV), 2=PSD(dBV/sqrt(Hz)), 3=ASD(V/sqrt(Hz)) */
+static int g_spec_avg_mode = 2;  /* 0=Off, 1=Welch+EMA4, 2=Welch+EMA16, 3=Welch+EMA64, 4=Cumulative, 5=PeakHold */
+static int g_spec_freq_log = 0;  /* 0=Linear F, 1=Log F */
+static bool g_spec_auto_f = true;
+static double g_spec_f_min = 0.0;
+static double g_spec_f_max = 500.0;
+static bool g_spec_auto_y = true;
+static double g_spec_y_min = -100.0;
+static double g_spec_y_max = 20.0;
 static bool g_spec_remove_dc = false;
+static bool g_spec_phase_unwrap = false;
+static bool g_spec_mux_comp = true;
 static double g_spec_yaw = -38.0;
 static double g_spec_pitch = 28.0;
 static bool g_spec_3d_dragging = false;
+static bool g_spec_2d_dragging = false;
 static POINT g_spec_drag_pt = {0, 0};
 static double g_spec_drag_yaw = 0.0;
 static double g_spec_drag_pitch = 0.0;
+static double g_spec_drag_fmin = 0.0;
+static double g_spec_drag_fmax = 500.0;
+static double g_spec_drag_ymin = -100.0;
+static double g_spec_drag_ymax = 20.0;
+static bool g_spec_hover = false;
+static POINT g_spec_hover_pt = {0, 0};
+static RECT g_spec_last_plot_rc = {0, 0, 0, 0};
+static double g_spec_last_view_fmin = 0.0;
+static double g_spec_last_view_fmax = 500.0;
+static double g_spec_last_view_ymin = -100.0;
+static double g_spec_last_view_ymax = 20.0;
 static HFONT hFontUI, hFontMono, hFontBold;
 static RECT g_rcScope = {350, 40, 1190, 392};
 
@@ -302,14 +346,20 @@ static void set_status_msg(const char *fmt, ...) {
     set_text_u8(hLblStatusBar, buf);
 }
 
+static void reset_spec_averaging(void);
+
 static void clear_scope_history(void) {
     if (g_cs_init) EnterCriticalSection(&g_trace_cs);
     memset(g_trace_buf, 0, sizeof(g_trace_buf));
+    memset(g_spec_buf, 0, sizeof(g_spec_buf));
     memset(g_last_frame, 0, sizeof(g_last_frame));
     g_trace_head = 0;
     g_trace_count = 0;
+    g_spec_head = 0;
+    g_spec_count = 0;
     g_trace_seq++;
     if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
+    reset_spec_averaging();
 }
 
 static void free_cached_dc(HDC *pMemDC, HBITMAP *pBmp, HBITMAP *pOldBmp, int *pW, int *pH) {
@@ -348,9 +398,12 @@ static void push_trace_frames(const double *frames, uint32_t frame_count, uint32
         for (uint32_t c = 0; c < lch_cnt; c++) {
             g_last_frame[c] = fr[c];
             g_trace_buf[c][g_trace_head] = fr[c];
+            g_spec_buf[c][g_spec_head] = fr[c];
         }
         g_trace_head = (g_trace_head + 1) % SCOPE_HISTORY_LEN;
         if (g_trace_count < SCOPE_HISTORY_LEN) g_trace_count++;
+        g_spec_head = (g_spec_head + 1) % SPEC_HISTORY_LEN;
+        if (g_spec_count < SPEC_HISTORY_LEN) g_spec_count++;
     }
     g_trace_seq++;
     if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
@@ -418,9 +471,12 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
                         for (uint32_t c = 0; c < lch_cnt; c++) {
                             g_last_frame[c] = frame_acc[c];
                             g_trace_buf[c][g_trace_head] = frame_acc[c];
+                            g_spec_buf[c][g_spec_head] = frame_acc[c];
                         }
                         g_trace_head = (g_trace_head + 1) % SCOPE_HISTORY_LEN;
                         if (g_trace_count < SCOPE_HISTORY_LEN) g_trace_count++;
+                        g_spec_head = (g_spec_head + 1) % SPEC_HISTORY_LEN;
+                        if (g_spec_count < SPEC_HISTORY_LEN) g_spec_count++;
                         completed_cnt++;
                         acc_pos = 0;
                     }
@@ -549,8 +605,8 @@ static void clamp_scope_params(void) {
     if (g_y_scale > 100.0)  g_y_scale = 100.0;
     if (g_y_offset < -100.0) g_y_offset = -100.0;
     if (g_y_offset > 100.0)  g_y_offset = 100.0;
-    if (g_x_scale < 0.1)    g_x_scale = 0.1;
-    if (g_x_scale > 20.0)   g_x_scale = 20.0;
+    if (g_x_scale < 0.01)   g_x_scale = 0.01;
+    if (g_x_scale > 100.0)  g_x_scale = 100.0;
     double max_x_off = (double)SCOPE_HISTORY_LEN;
     if (g_x_offset < -max_x_off) g_x_offset = -max_x_off;
     if (g_x_offset > max_x_off)  g_x_offset = max_x_off;
@@ -558,7 +614,7 @@ static void clamp_scope_params(void) {
 
 /* Шаг масштаба по стандартному ряду 1-2-5 (dir > 0: увеличить масштаб, dir < 0: уменьшить) */
 static double step_scale_125(double cur, int dir, double min_val, double max_val) {
-    static const double steps[] = {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0};
+    static const double steps[] = {0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0};
     const int n = (int)(sizeof(steps) / sizeof(steps[0]));
     const double eps = 1e-6;
     double next = cur;
@@ -621,10 +677,14 @@ static void sync_scope_inputs(void) {
         double v_div = (10.0 / g_y_scale) / 4.0;
         double win_samples = SCOPE_DEFAULT_WINDOW / g_x_scale;
         double ms_div = (win_samples / 10.0) * (1000.0 / f_frame);
+        char tdiv[32];
+        if (ms_div >= 1000.0)     snprintf(tdiv, sizeof(tdiv), "%.2f %s", ms_div * 1e-3, tr("с/дел", "s/div"));
+        else if (ms_div < 0.1)    snprintf(tdiv, sizeof(tdiv), "%.2f %s", ms_div * 1e3, tr("мкс/дел", "us/div"));
+        else                      snprintf(tdiv, sizeof(tdiv), "%.2f %s", ms_div, tr("мс/дел", "ms/div"));
         snprintf(buf, sizeof(buf),
-                 tr("%.2f В/дел | %.2f мс/дел\r\nОкно: %.0f отсч.",
-                    "%.2f V/div | %.2f ms/div\r\nWindow: %.0f smpl"),
-                 v_div, ms_div, win_samples);
+                 tr("%.2f В/дел | %s\r\nОкно: %.0f отсч.",
+                    "%.2f V/div | %s\r\nWindow: %.0f smpl"),
+                 v_div, tdiv, win_samples);
         set_text_u8(hLblScopeInfo, buf);
     }
 }
@@ -1354,21 +1414,150 @@ static void show_help_dialog(HWND parent) {
 static HWND create_ctrl(HWND parent, const wchar_t *cls, const char *txt_u8, DWORD style,
                         int x, int y, int w, int h, int id, HFONT font);
 
-/* ==================== АНАЛИЗАТОР СПЕКТРА И 3D СПЕКТРОГРАММА ==================== */
+/* ==================== АНАЛИЗАТОР СПЕКТРА, 3D СПЕКТРОГРАММА И АЧХ/ФЧХ ==================== */
 
-#define SPEC_MAX_FFT    2048
-#define SPEC_3D_SLICES  32
-#define SPEC_3D_FBINS   64
-#define SPEC_PALETTE_N  64
+#define SPEC_MAX_FFT        16384
+#define SPEC_FFT_COUNT      9
+#define SPEC_WELCH_MAX_SEGS 16
+#define SPEC_3D_SLICES      32
+#define SPEC_3D_FBINS       64
+#define SPEC_PALETTE_N      64
 
 static HBRUSH g_heat_brushes[SPEC_PALETTE_N] = {0};
 static HPEN   g_heat_pens[SPEC_PALETTE_N]    = {0};
 static bool   g_heat_init = false;
 
+/* Статические рабочие буферы БПФ/Уэлча/FRF (используются только в UI-потоке, берегут стек) */
+static double   g_fft_re[SPEC_MAX_FFT];
+static double   g_fft_im[SPEC_MAX_FFT];
+static double   g_fft_re2[SPEC_MAX_FFT];
+static double   g_fft_im2[SPEC_MAX_FFT];
+static double   g_win_lut[SPEC_MAX_FFT];
+static double   g_spec_inst_pamp[SPEC_MAX_FFT / 2 + 1];
+static double   g_spec_avg_pamp[SPEC_MAX_FFT / 2 + 1];
+static uint32_t g_spec_avg_count = 0;
+static uint64_t g_spec_avg_last_seq = (uint64_t)-1;
+static uint32_t g_spec_avg_ch = (uint32_t)-1;
+static int      g_spec_avg_nfft = -1;
+static int      g_spec_avg_win = -1;
+static int      g_spec_avg_mode_c = -1;
+static bool     g_spec_avg_dc = false;
+static double   g_spec_avg_fs = -1.0;
+
+/* Состояние сглаженного авто-масштаба Y (гистерезис против скачков шкалы) */
+static double   g_spec_autoy_top = 1.0;
+static int      g_spec_autoy_low_cnt = 0;
+static int      g_spec_autoy_scale_c = -1;
+
+/* Накопители взаимного спектра для АЧХ/ФЧХ (H1 = Syx / Sxx, когерентность gamma^2) */
+static double   g_frf_sxx[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_syy[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_syx_re[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_syx_im[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_inst_sxx[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_inst_syy[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_inst_syx_re[SPEC_MAX_FFT / 2 + 1];
+static double   g_frf_inst_syx_im[SPEC_MAX_FFT / 2 + 1];
+static uint32_t g_frf_count = 0;
+static uint64_t g_frf_last_seq = (uint64_t)-1;
+static uint32_t g_frf_ch_in = (uint32_t)-1;
+static uint32_t g_frf_ch_out = (uint32_t)-1;
+static int      g_frf_nfft = -1;
+static int      g_frf_win = -1;
+static int      g_frf_avg_mode_c = -1;
+static bool     g_frf_dc = false;
+static double   g_frf_fs = -1.0;
+
+static void reset_spec_averaging(void) {
+    g_spec_avg_count = 0;
+    g_spec_avg_last_seq = (uint64_t)-1;
+    g_frf_count = 0;
+    g_frf_last_seq = (uint64_t)-1;
+    g_spec_autoy_low_cnt = 0;
+    g_spec_autoy_scale_c = -1;
+}
+
 static int get_spec_fft_size(void) {
-    static const int sizes[] = {64, 128, 256, 512, 1024, 2048};
-    if (g_spec_fft_idx < 0 || g_spec_fft_idx >= 6) return 256;
+    static const int sizes[SPEC_FFT_COUNT] = {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
+    if (g_spec_fft_idx < 0 || g_spec_fft_idx >= SPEC_FFT_COUNT) return 512;
     return sizes[g_spec_fft_idx];
+}
+
+/* Гибкое форматирование частоты от десятых долей Гц до МГц */
+static void format_freq_u8(double hz, char *buf, size_t sz, bool compact) {
+    if (!buf || sz == 0) return;
+    double a = fabs(hz);
+    const char *u_hz  = tr("Гц", "Hz");
+    const char *u_khz = tr("кГц", "kHz");
+    const char *u_mhz = tr("МГц", "MHz");
+    if (a < 1e-6) {
+        snprintf(buf, sz, "0 %s", u_hz);
+    } else if (a < 1.0) {
+        snprintf(buf, sz, compact ? "%.2f%s" : "%.3f %s", hz, u_hz);
+    } else if (a < 10.0) {
+        snprintf(buf, sz, compact ? "%.2f%s" : "%.2f %s", hz, u_hz);
+    } else if (a < 100.0) {
+        snprintf(buf, sz, compact ? "%.1f%s" : "%.2f %s", hz, u_hz);
+    } else if (a < 1000.0) {
+        snprintf(buf, sz, compact ? "%.0f%s" : "%.1f %s", hz, u_hz);
+    } else if (a < 1e4) {
+        snprintf(buf, sz, compact ? "%.2f%s" : "%.3f %s", hz * 1e-3, u_khz);
+    } else if (a < 1e5) {
+        snprintf(buf, sz, compact ? "%.1f%s" : "%.2f %s", hz * 1e-3, u_khz);
+    } else if (a < 1e6) {
+        snprintf(buf, sz, compact ? "%.0f%s" : "%.2f %s", hz * 1e-3, u_khz);
+    } else if (a < 1e7) {
+        snprintf(buf, sz, compact ? "%.2f%s" : "%.3f %s", hz * 1e-6, u_mhz);
+    } else {
+        snprintf(buf, sz, compact ? "%.1f%s" : "%.2f %s", hz * 1e-6, u_mhz);
+    }
+}
+
+static void format_freq_edit(double hz, char *buf, size_t sz) {
+    if (!buf || sz == 0) return;
+    double a = fabs(hz);
+    if (a < 1e-6)        snprintf(buf, sz, "0");
+    else if (a < 10.0)   snprintf(buf, sz, "%.3f", hz);
+    else if (a < 1000.0) snprintf(buf, sz, "%.1f", hz);
+    else if (a < 1e6)    snprintf(buf, sz, "%.2fk", hz * 1e-3);
+    else                 snprintf(buf, sz, "%.3fM", hz * 1e-6);
+}
+
+/* Парсер частоты с поддержкой суффиксов (0.1, 100, 10k/10к, 1.5M/1.5М, 500m) */
+static bool parse_freq_edit(HWND hw, double *out_hz) {
+    if (!hw || !out_hz) return false;
+    wchar_t wbuf[64] = {0};
+    GetWindowTextW(hw, wbuf, 63);
+    char buf[128] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf) - 1, NULL, NULL);
+    const char *p = buf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (errno != 0 || end == p || !isfinite(v)) return false;
+    while (*end && isspace((unsigned char)*end)) end++;
+    double mult = 1.0;
+    if (*end != '\0') {
+        if (*end == 'k' || *end == 'K' ||
+            ((unsigned char)end[0] == 0xD0 && ((unsigned char)end[1] == 0xBA || (unsigned char)end[1] == 0x9A))) {
+            mult = 1e3;
+        } else if (*end == 'M' ||
+            ((unsigned char)end[0] == 0xD0 && (unsigned char)end[1] == 0x9C)) {
+            mult = 1e6;
+        } else if (*end == 'm' ||
+            ((unsigned char)end[0] == 0xD0 && (unsigned char)end[1] == 0xBC)) {
+            mult = 1e-3;
+        } else if (*end == 'h' || *end == 'H' ||
+            ((unsigned char)end[0] == 0xD0 && ((unsigned char)end[1] == 0x93 || (unsigned char)end[1] == 0xB3))) {
+            mult = 1.0;
+        } else {
+            return false;
+        }
+    }
+    *out_hz = v * mult;
+    return true;
 }
 
 static COLORREF heatmap_color(double t) {
@@ -1452,8 +1641,9 @@ static void fft_radix2(double *re, double *im, int n) {
     }
 }
 
-static void build_window_lut(int type, int m, double *w_out, double *w_sum_out) {
+static void build_window_lut(int type, int m, double *w_out, double *w_sum_out, double *w_sq_out) {
     double sum = 0.0;
+    double sq = 0.0;
     for (int k = 0; k < m; k++) {
         double w = 1.0;
         if (m > 1) {
@@ -1463,49 +1653,260 @@ static void build_window_lut(int type, int m, double *w_out, double *w_sum_out) 
                 case 0:  w = 0.5 * (1.0 - cos(x)); break;                      /* Hann */
                 case 1:  w = 0.54 - 0.46 * cos(x); break;                      /* Hamming */
                 case 2:  w = 0.42 - 0.5 * cos(x) + 0.08 * cos(2.0 * x); break; /* Blackman */
+                case 4:  w = 0.21557895 - 0.41663158 * cos(x) + 0.277263158 * cos(2.0 * x)
+                           - 0.083578947 * cos(3.0 * x) + 0.006947368 * cos(4.0 * x); break; /* Flat-Top */
                 default: w = 1.0; break;                                       /* Rect */
             }
         }
         w_out[k] = w;
         sum += w;
+        sq  += w * w;
     }
     *w_sum_out = sum;
+    if (w_sq_out) *w_sq_out = sq;
 }
 
-static void compute_spectrum_slice_buf(const double *samples, uint32_t start_k, uint32_t count_m,
-                                       int n_fft, const double *win_lut, double w_sum,
-                                       bool remove_dc, double *out_mag) {
-    double re[SPEC_MAX_FFT];
-    double im[SPEC_MAX_FFT];
+/* Вычисление одного сегмента БПФ со взвешенным удалением DC (устраняет утечку постоянной составляющей на меандре) */
+static void compute_fft_segment(const double *samples, uint32_t start_k, uint32_t count_m,
+                                int n_fft, const double *win_lut, double w_sum,
+                                bool remove_dc, double *re, double *im) {
     if (n_fft > SPEC_MAX_FFT) n_fft = SPEC_MAX_FFT;
     if (count_m > (uint32_t)n_fft) count_m = (uint32_t)n_fft;
 
-    double mean = 0.0;
-    if (remove_dc && count_m > 0) {
+    double w_mean = 0.0;
+    if (remove_dc && count_m > 0 && w_sum > 1e-12) {
+        double acc = 0.0;
         for (uint32_t j = 0; j < count_m; j++) {
-            mean += samples[start_k + j];
+            acc += samples[start_k + j] * win_lut[j];
         }
-        mean /= (double)count_m;
+        w_mean = acc / w_sum;
     }
 
     for (uint32_t j = 0; j < count_m; j++) {
-        re[j] = (samples[start_k + j] - mean) * win_lut[j];
+        re[j] = (samples[start_k + j] - w_mean) * win_lut[j];
         im[j] = 0.0;
     }
     for (int j = (int)count_m; j < n_fft; j++) {
         re[j] = 0.0;
         im[j] = 0.0;
     }
-
     fft_radix2(re, im, n_fft);
+}
 
+/* Усредненный по Уэлчу (перекрытие 75%) спектр мощности амплитуд (V_peak^2) */
+static void compute_welch_pamp(const double *samples, uint32_t snap_cnt,
+                               int n_fft, const double *win_lut, double w_sum,
+                               bool remove_dc, bool use_welch, double *out_pamp) {
+    int half = n_fft / 2;
+    double norm2 = (w_sum > 1e-12) ? (w_sum * w_sum) : 1.0;
+
+    if (snap_cnt < (uint32_t)n_fft || !use_welch) {
+        uint32_t avail = (snap_cnt < (uint32_t)n_fft) ? snap_cnt : (uint32_t)n_fft;
+        uint32_t start_k = snap_cnt - avail;
+        compute_fft_segment(samples, start_k, avail, n_fft, win_lut, w_sum, remove_dc, g_fft_re, g_fft_im);
+        out_pamp[0] = (g_fft_re[0] * g_fft_re[0] + g_fft_im[0] * g_fft_im[0]) / norm2;
+        for (int i = 1; i < half; i++) {
+            out_pamp[i] = 4.0 * (g_fft_re[i] * g_fft_re[i] + g_fft_im[i] * g_fft_im[i]) / norm2;
+        }
+        out_pamp[half] = (g_fft_re[half] * g_fft_re[half] + g_fft_im[half] * g_fft_im[half]) / norm2;
+        return;
+    }
+
+    uint32_t step = (uint32_t)(n_fft / 4);
+    if (step < 1U) step = 1U;
+    uint32_t max_segs = 1U + (snap_cnt - (uint32_t)n_fft) / step;
+    if (max_segs > SPEC_WELCH_MAX_SEGS) max_segs = SPEC_WELCH_MAX_SEGS;
+
+    for (int i = 0; i <= half; i++) out_pamp[i] = 0.0;
+
+    for (uint32_t s = 0; s < max_segs; s++) {
+        uint32_t end_k = snap_cnt - s * step;
+        uint32_t start_k = end_k - (uint32_t)n_fft;
+        compute_fft_segment(samples, start_k, (uint32_t)n_fft, n_fft, win_lut, w_sum, remove_dc, g_fft_re, g_fft_im);
+        out_pamp[0] += (g_fft_re[0] * g_fft_re[0] + g_fft_im[0] * g_fft_im[0]) / norm2;
+        for (int i = 1; i < half; i++) {
+            out_pamp[i] += 4.0 * (g_fft_re[i] * g_fft_re[i] + g_fft_im[i] * g_fft_im[i]) / norm2;
+        }
+        out_pamp[half] += (g_fft_re[half] * g_fft_re[half] + g_fft_im[half] * g_fft_im[half]) / norm2;
+    }
+    double inv_m = 1.0 / (double)max_segs;
+    for (int i = 0; i <= half; i++) out_pamp[i] *= inv_m;
+}
+
+static void compute_spectrum_slice_buf(const double *samples, uint32_t start_k, uint32_t count_m,
+                                       int n_fft, const double *win_lut, double w_sum,
+                                       bool remove_dc, double *out_mag) {
+    compute_fft_segment(samples, start_k, count_m, n_fft, win_lut, w_sum, remove_dc, g_fft_re, g_fft_im);
     double norm = (w_sum > 1e-12) ? w_sum : 1.0;
     int half = n_fft / 2;
-    out_mag[0] = hypot(re[0], im[0]) / norm;
+    out_mag[0] = hypot(g_fft_re[0], g_fft_im[0]) / norm;
     for (int i = 1; i < half; i++) {
-        out_mag[i] = 2.0 * hypot(re[i], im[i]) / norm;
+        out_mag[i] = 2.0 * hypot(g_fft_re[i], g_fft_im[i]) / norm;
     }
-    out_mag[half] = hypot(re[half], im[half]) / norm;
+    out_mag[half] = hypot(g_fft_re[half], g_fft_im[half]) / norm;
+}
+
+/* Преобразование частоты в координату X (поддержка Лин. F и Лог. F) */
+static double freq_to_norm_x(double f, double f_min, double f_max, bool log_f) {
+    if (log_f) {
+        double lo = (f_min > 1e-4) ? f_min : 1e-4;
+        double hi = (f_max > lo * 1.001) ? f_max : (lo * 10.0);
+        if (f <= lo) return 0.0;
+        if (f >= hi) return 1.0;
+        return (log10(f) - log10(lo)) / (log10(hi) - log10(lo));
+    }
+    double span = f_max - f_min;
+    if (span <= 1e-12) return 0.0;
+    return (f - f_min) / span;
+}
+
+static double norm_x_to_freq(double u, double f_min, double f_max, bool log_f) {
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    if (log_f) {
+        double lo = (f_min > 1e-4) ? f_min : 1e-4;
+        double hi = (f_max > lo * 1.001) ? f_max : (lo * 10.0);
+        return pow(10.0, log10(lo) + u * (log10(hi) - log10(lo)));
+    }
+    return f_min + u * (f_max - f_min);
+}
+
+static void get_effective_freq_bounds(double f_frame, int n_fft, double *out_fmin, double *out_fmax) {
+    double f_nyq = f_frame * 0.5;
+    if (f_nyq < 1e-3) f_nyq = 1.0;
+    double df = f_frame / (double)n_fft;
+    double fmin = g_spec_auto_f ? (g_spec_freq_log ? fmax(df, f_nyq * 1e-4) : 0.0) : g_spec_f_min;
+    double fmax_v = g_spec_auto_f ? f_nyq : g_spec_f_max;
+    if (g_spec_freq_log) {
+        double min_log = fmax(df * 0.5, 1e-3);
+        if (fmin < min_log) fmin = min_log;
+    } else {
+        if (fmin < 0.0) fmin = 0.0;
+    }
+    if (fmax_v > f_nyq) fmax_v = f_nyq;
+    if (fmax_v <= fmin + 1e-6) {
+        fmin = g_spec_freq_log ? fmax(df, f_nyq * 1e-4) : 0.0;
+        fmax_v = f_nyq;
+    }
+    *out_fmin = fmin;
+    *out_fmax = fmax_v;
+}
+
+static void sync_spec_scale_edits(double f_min, double f_max, double y_min, double y_max) {
+    if (!hSpecWnd || !IsWindow(hSpecWnd)) return;
+    HWND focus = GetFocus();
+    char buf[32];
+    if (hSpecEdtFMin && focus != hSpecEdtFMin) {
+        format_freq_edit(f_min, buf, sizeof(buf));
+        SetWindowTextA(hSpecEdtFMin, buf);
+    }
+    if (hSpecEdtFMax && focus != hSpecEdtFMax) {
+        format_freq_edit(f_max, buf, sizeof(buf));
+        SetWindowTextA(hSpecEdtFMax, buf);
+    }
+    if (hSpecEdtYMin && focus != hSpecEdtYMin) {
+        snprintf(buf, sizeof(buf), (fabs(y_min) < 1.0 && fabs(y_min) > 1e-6) ? "%.4g" : "%.1f", y_min);
+        SetWindowTextA(hSpecEdtYMin, buf);
+    }
+    if (hSpecEdtYMax && focus != hSpecEdtYMax) {
+        snprintf(buf, sizeof(buf), (fabs(y_max) < 1.0 && fabs(y_max) > 1e-6) ? "%.4g" : "%.1f", y_max);
+        SetWindowTextA(hSpecEdtYMax, buf);
+    }
+}
+
+/* Отрисовка гибкой сетки частот (Линейная с 1-2-5 шагом или Логарифмическая по декадам) */
+static void draw_freq_grid(HDC memDC, int padL, int padT, int plotW, int plotH,
+                           double f_min, double f_max, bool log_f, bool draw_labels,
+                           HPEN gridPen, HPEN minorPen, HPEN axisPen) {
+    int last_lbl_right = -1000;
+    if (log_f) {
+        double log_lo = log10(fmax(f_min, 1e-4));
+        double log_hi = log10(fmax(f_max, f_min * 1.01));
+        int dec_lo = (int)floor(log_lo);
+        int dec_hi = (int)ceil(log_hi);
+        double decades = log_hi - log_lo;
+
+        for (int d = dec_lo; d <= dec_hi; d++) {
+            double base = pow(10.0, (double)d);
+            for (int m = 1; m <= 9; m++) {
+                double f = base * (double)m;
+                if (f < f_min * 0.999 || f > f_max * 1.001) continue;
+                double u = freq_to_norm_x(f, f_min, f_max, true);
+                int x = padL + (int)lround(u * (double)plotW);
+                SelectObject(memDC, (m == 1) ? gridPen : minorPen);
+                MoveToEx(memDC, x, padT, NULL);
+                LineTo(memDC, x, padT + plotH);
+
+                bool show_lbl = (m == 1) || (decades < 2.2 && (m == 2 || m == 5)) || (decades < 0.8 && (m == 3 || m == 7));
+                if (draw_labels && show_lbl && x - 26 > last_lbl_right) {
+                    char flbl[28];
+                    format_freq_u8(f, flbl, sizeof(flbl), true);
+                    int tx = x - 20;
+                    if (tx < padL) tx = padL;
+                    if (tx > padL + plotW - 44) tx = padL + plotW - 44;
+                    text_out_u8(memDC, tx, padT + plotH + 4, flbl);
+                    last_lbl_right = tx + 50;
+                }
+            }
+        }
+    } else {
+        double span = f_max - f_min;
+        if (span <= 1e-12) span = 1.0;
+        double raw_step = span / 8.0;
+        double p10 = pow(10.0, floor(log10(raw_step)));
+        double norm = raw_step / p10;
+        double step = (norm <= 1.0) ? 1.0 * p10 : (norm <= 2.0) ? 2.0 * p10 : (norm <= 5.0) ? 5.0 * p10 : 10.0 * p10;
+        double f0 = ceil(f_min / step - 1e-9) * step;
+
+        for (double f = f0; f <= f_max + step * 1e-6; f += step) {
+            double u = (f - f_min) / span;
+            if (u < -0.001 || u > 1.001) continue;
+            int x = padL + (int)lround(u * (double)plotW);
+            SelectObject(memDC, (fabs(u) < 0.002) ? axisPen : gridPen);
+            MoveToEx(memDC, x, padT, NULL);
+            LineTo(memDC, x, padT + plotH);
+            if (draw_labels && x - 24 > last_lbl_right) {
+                char flbl[28];
+                format_freq_u8(f, flbl, sizeof(flbl), true);
+                int tx = x - 20;
+                if (tx < padL) tx = padL;
+                if (tx > padL + plotW - 46) tx = padL + plotW - 46;
+                text_out_u8(memDC, tx, padT + plotH + 4, flbl);
+                last_lbl_right = tx + 52;
+            }
+        }
+    }
+    SelectObject(memDC, axisPen);
+    MoveToEx(memDC, padL, padT, NULL);
+    LineTo(memDC, padL, padT + plotH);
+}
+
+/* Преобразование накопленной мощности амплитуд (V_peak^2) в выбранную величину шкалы Y */
+static double pamp_to_display_val(double pamp, int bin, int half, double enbw, int scale_mode) {
+    double psd = (bin == 0 || bin == half) ? (pamp / enbw) : (0.5 * pamp / enbw);
+    switch (scale_mode) {
+        case 0:  return sqrt(fmax(pamp, 0.0));                          /* Амплитуда, В */
+        case 1:  return 10.0 * log10(fmax(pamp, 1e-14));                /* Амплитуда, дБВ */
+        case 2:  return 10.0 * log10(fmax(psd,  1e-18));                /* СПМ (PSD), дБВ/√Гц */
+        case 3:  return sqrt(fmax(psd,  0.0));                          /* СПМ (ASD), В/√Гц */
+        default: return sqrt(fmax(pamp, 0.0));
+    }
+}
+
+static void format_y_tick(double v, int scale_mode, double y_span, char *buf, size_t sz) {
+    if (scale_mode == 1 || scale_mode == 2) {
+        snprintf(buf, sz, "%+6.1f", v);
+    } else if (y_span < 1e-3) {
+        snprintf(buf, sz, "%6.2e", v);
+    } else if (y_span < 0.05) {
+        snprintf(buf, sz, "%6.4f", v);
+    } else if (y_span < 0.5) {
+        snprintf(buf, sz, "%6.3f", v);
+    } else if (y_span < 5.0) {
+        snprintf(buf, sz, "%6.2f", v);
+    } else {
+        snprintf(buf, sz, "%6.1f", v);
+    }
 }
 
 static void project_3d(double u, double v, double h_val,
@@ -1536,54 +1937,150 @@ static void project_3d(double u, double v, double h_val,
 }
 
 static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_frame,
-                             const double *snap, uint32_t snap_cnt) {
-    int padL = 64, padR = 18, padT = 32, padB = 38;
+                             const double *snap, uint32_t snap_cnt, uint64_t snap_seq) {
+    int padL = 74, padR = 18, padT = 32, padB = 38;
     int plotW = w - padL - padR;
     int plotH = h - padT - padB;
     if (plotW <= 20 || plotH <= 20) return;
 
     int n_fft = get_spec_fft_size();
     int half = n_fft / 2;
-    double f_nyq = f_frame * 0.5;
-
     uint32_t avail = (snap_cnt < (uint32_t)n_fft) ? snap_cnt : (uint32_t)n_fft;
-    uint32_t start_k = snap_cnt - avail;
-    double win_lut[SPEC_MAX_FFT];
-    double w_sum = 0.0;
-    build_window_lut(g_spec_win_type, (int)avail, win_lut, &w_sum);
 
-    double mag[SPEC_MAX_FFT / 2 + 1];
-    compute_spectrum_slice_buf(snap, start_k, avail, n_fft, win_lut, w_sum, g_spec_remove_dc, mag);
+    double w_sum = 0.0, w_sq = 0.0;
+    build_window_lut(g_spec_win_type, (int)avail, g_win_lut, &w_sum, &w_sq);
+    double enbw = (w_sum > 1e-12) ? (f_frame * w_sq / (w_sum * w_sum)) : (f_frame / (double)n_fft);
+    if (enbw < 1e-9) enbw = 1e-9;
 
-    double y_min = 0.0, y_max = 1.0;
-    double peak_val = 0.0;
+    bool params_changed = (g_spec_avg_ch != ch || g_spec_avg_nfft != n_fft ||
+                           g_spec_avg_win != g_spec_win_type || g_spec_avg_mode_c != g_spec_avg_mode ||
+                           g_spec_avg_dc != g_spec_remove_dc || fabs(g_spec_avg_fs - f_frame) > 1e-6);
+    if (params_changed) {
+        g_spec_avg_count = 0;
+        g_spec_avg_last_seq = (uint64_t)-1;
+        g_spec_avg_ch = ch;
+        g_spec_avg_nfft = n_fft;
+        g_spec_avg_win = g_spec_win_type;
+        g_spec_avg_mode_c = g_spec_avg_mode;
+        g_spec_avg_dc = g_spec_remove_dc;
+        g_spec_avg_fs = f_frame;
+    }
+
+    if (snap_seq != g_spec_avg_last_seq || g_spec_avg_count == 0) {
+        bool use_welch = (g_spec_avg_mode != 0);
+        compute_welch_pamp(snap, snap_cnt, n_fft, g_win_lut, w_sum, g_spec_remove_dc, use_welch, g_spec_inst_pamp);
+        if (g_spec_avg_count == 0 || g_spec_avg_mode == 0) {
+            memcpy(g_spec_avg_pamp, g_spec_inst_pamp, (size_t)(half + 1) * sizeof(double));
+            g_spec_avg_count = 1;
+        } else if (g_spec_avg_mode == 5) {
+            g_spec_avg_count++;
+            for (int i = 0; i <= half; i++) {
+                if (g_spec_inst_pamp[i] > g_spec_avg_pamp[i]) g_spec_avg_pamp[i] = g_spec_inst_pamp[i];
+            }
+        } else {
+            g_spec_avg_count++;
+            double n_eff = (g_spec_avg_mode == 1) ? 4.0 : (g_spec_avg_mode == 2) ? 16.0 :
+                           (g_spec_avg_mode == 3) ? 64.0 : (double)g_spec_avg_count;
+            if ((double)g_spec_avg_count < n_eff) n_eff = (double)g_spec_avg_count;
+            double alpha = 1.0 / n_eff;
+            double om = 1.0 - alpha;
+            for (int i = 0; i <= half; i++) {
+                g_spec_avg_pamp[i] = om * g_spec_avg_pamp[i] + alpha * g_spec_inst_pamp[i];
+            }
+        }
+        g_spec_avg_last_seq = snap_seq;
+    }
+
+    double f_min = 0.0, f_max = f_frame * 0.5;
+    get_effective_freq_bounds(f_frame, n_fft, &f_min, &f_max);
+    bool log_f = (g_spec_freq_log != 0);
+    bool is_db = (g_spec_scale_mode == 1 || g_spec_scale_mode == 2);
+
+    /* Поиск пика в видимой полосе [f_min .. f_max] */
+    double peak_val = -1e30;
+    double max_vis = -1e30;
     int peak_bin = 1;
-    for (int i = 1; i <= half; i++) {
-        if (mag[i] > peak_val) {
-            peak_val = mag[i];
+    for (int i = 0; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        if (fi < f_min || fi > f_max) continue;
+        double dv = pamp_to_display_val(g_spec_avg_pamp[i], i, half, enbw, g_spec_scale_mode);
+        if (dv > max_vis) max_vis = dv;
+        if (i >= 1 && dv > peak_val) {
+            peak_val = dv;
             peak_bin = i;
         }
     }
-    double max_all = mag[0] > peak_val ? mag[0] : peak_val;
-
-    if (g_spec_scale_db) {
-        y_min = -90.0;
-        y_max = 20.0;
-    } else {
-        double ceil_v = max_all * 1.15;
-        if (ceil_v < 0.05) ceil_v = 0.05;
-        double p10 = pow(10.0, floor(log10(ceil_v)));
-        double norm_v = ceil_v / p10;
-        if (norm_v <= 1.0)      y_max = 1.0 * p10;
-        else if (norm_v <= 2.0) y_max = 2.0 * p10;
-        else if (norm_v <= 5.0) y_max = 5.0 * p10;
-        else                    y_max = 10.0 * p10;
-        y_min = 0.0;
+    if (peak_val < -1e20) {
+        peak_bin = 1;
+        peak_val = pamp_to_display_val(g_spec_avg_pamp[1], 1, half, enbw, g_spec_scale_mode);
+        max_vis = peak_val;
     }
 
-    HPEN gridPen = CreatePen(PS_DOT, 1, RGB(40, 49, 62));
-    HPEN axisPen = CreatePen(PS_SOLID, 1, RGB(82, 96, 115));
-    HPEN oldPen  = (HPEN)SelectObject(memDC, gridPen);
+    double y_min = g_spec_y_min, y_max = g_spec_y_max;
+    if (g_spec_auto_y) {
+        if (is_db) {
+            double top_db = ceil((max_vis + 8.0) / 10.0) * 10.0;
+            if (top_db < -20.0) top_db = -20.0;
+            if (top_db > 40.0) top_db = 40.0;
+            if (g_spec_autoy_scale_c != g_spec_scale_mode) {
+                g_spec_autoy_top = top_db;
+                g_spec_autoy_low_cnt = 0;
+                g_spec_autoy_scale_c = g_spec_scale_mode;
+            } else if (top_db > g_spec_autoy_top) {
+                g_spec_autoy_top = top_db;
+                g_spec_autoy_low_cnt = 0;
+            } else if (top_db < g_spec_autoy_top - 15.0) {
+                if (++g_spec_autoy_low_cnt >= 12) {
+                    g_spec_autoy_top = top_db;
+                    g_spec_autoy_low_cnt = 0;
+                }
+            } else {
+                g_spec_autoy_low_cnt = 0;
+            }
+            y_max = g_spec_autoy_top;
+            y_min = y_max - 110.0;
+        } else {
+            double ceil_v = max_vis * 1.18;
+            if (ceil_v < 1e-5) ceil_v = 1e-5;
+            double p10 = pow(10.0, floor(log10(ceil_v)));
+            double nv = ceil_v / p10;
+            double target = (nv <= 1.0) ? 1.0 * p10 : (nv <= 2.0) ? 2.0 * p10 : (nv <= 5.0) ? 5.0 * p10 : 10.0 * p10;
+            if (g_spec_autoy_scale_c != g_spec_scale_mode || g_spec_autoy_top <= 0.0) {
+                g_spec_autoy_top = target;
+                g_spec_autoy_low_cnt = 0;
+                g_spec_autoy_scale_c = g_spec_scale_mode;
+            } else if (target > g_spec_autoy_top) {
+                g_spec_autoy_top = target;
+                g_spec_autoy_low_cnt = 0;
+            } else if (max_vis < g_spec_autoy_top * 0.35) {
+                if (++g_spec_autoy_low_cnt >= 12) {
+                    g_spec_autoy_top = target;
+                    g_spec_autoy_low_cnt = 0;
+                }
+            } else {
+                g_spec_autoy_low_cnt = 0;
+            }
+            y_min = 0.0;
+            y_max = g_spec_autoy_top;
+        }
+    } else if (y_max <= y_min + 1e-9) {
+        y_max = y_min + (is_db ? 100.0 : 1.0);
+    }
+
+    g_spec_last_plot_rc.left = padL;
+    g_spec_last_plot_rc.top = padT;
+    g_spec_last_plot_rc.right = padL + plotW;
+    g_spec_last_plot_rc.bottom = padT + plotH;
+    g_spec_last_view_fmin = f_min;
+    g_spec_last_view_fmax = f_max;
+    g_spec_last_view_ymin = y_min;
+    g_spec_last_view_ymax = y_max;
+    sync_spec_scale_edits(f_min, f_max, y_min, y_max);
+
+    HPEN gridPen  = CreatePen(PS_DOT, 1, RGB(42, 52, 66));
+    HPEN minorPen = CreatePen(PS_DOT, 1, RGB(26, 33, 44));
+    HPEN axisPen  = CreatePen(PS_SOLID, 1, RGB(82, 96, 115));
+    HPEN oldPen   = (HPEN)SelectObject(memDC, gridPen);
     SetBkMode(memDC, TRANSPARENT);
     SelectObject(memDC, hFontMono);
     SetTextColor(memDC, RGB(148, 163, 184));
@@ -1594,31 +2091,14 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
         MoveToEx(memDC, padL, y, NULL);
         LineTo(memDC, padL + plotW, y);
         double v_lbl = y_max - ((y_max - y_min) * (double)i) / 8.0;
-        char lbl[20];
-        if (g_spec_scale_db)      snprintf(lbl, sizeof(lbl), "%+5.0fdB", v_lbl);
-        else if (y_max < 0.2)     snprintf(lbl, sizeof(lbl), "%5.3fV", v_lbl);
-        else if (y_max < 2.0)     snprintf(lbl, sizeof(lbl), "%5.2fV", v_lbl);
-        else                      snprintf(lbl, sizeof(lbl), "%5.1fV", v_lbl);
+        char lbl[24];
+        format_y_tick(v_lbl, g_spec_scale_mode, y_max - y_min, lbl, sizeof(lbl));
         text_out_u8(memDC, 4, y - 7, lbl);
     }
 
-    for (int j = 0; j <= 10; j++) {
-        int x = padL + (plotW * j) / 10;
-        SelectObject(memDC, (j == 0) ? axisPen : gridPen);
-        MoveToEx(memDC, x, padT, NULL);
-        LineTo(memDC, x, padT + plotH);
+    draw_freq_grid(memDC, padL, padT, plotW, plotH, f_min, f_max, log_f, true, gridPen, minorPen, axisPen);
 
-        if (j % 2 == 0) {
-            double fj = (f_nyq * (double)j) / 10.0;
-            char flbl[24];
-            if (f_nyq >= 5000.0) snprintf(flbl, sizeof(flbl), "%.1fk", fj / 1000.0);
-            else                 snprintf(flbl, sizeof(flbl), "%.0fHz", fj);
-            int tx = (j == 10) ? (x - 40) : (j == 0 ? x : x - 18);
-            text_out_u8(memDC, tx, padT + plotH + 4, flbl);
-        }
-    }
-
-    /* Отрисовка кривой спектра и точной полигональной заливки без ступенчатых выступов */
+    /* Отрисовка кривой спектра и полигональной заливки */
     int savedDC = SaveDC(memDC);
     IntersectClipRect(memDC, padL, padT, padL + plotW + 1, padT + plotH + 1);
 
@@ -1626,32 +2106,47 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
     HPEN specPen = CreatePen(PS_SOLID, 2, col);
     HBRUSH fillBr = CreateSolidBrush(RGB(GetRValue(col) / 4, GetGValue(col) / 4, GetBValue(col) / 4));
 
-    int base_y = padT + plotH;
-    POINT poly_pts[SPEC_MAX_FFT / 2 + 3];
-    for (int i = 0; i <= half; i++) {
-        double val = g_spec_scale_db ? (20.0 * log10(fmax(mag[i], 1e-6))) : mag[i];
+    static POINT poly_pts[SPEC_MAX_FFT / 2 + 4];
+    int n_pts = 0;
+    int start_i = log_f ? 1 : 0;
+    for (int i = start_i; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        if (fi < f_min * 0.99 && i < half) {
+            double fn = ((double)(i + 1) * f_frame) / (double)n_fft;
+            if (fn < f_min) continue;
+        }
+        double u = freq_to_norm_x(fi, f_min, f_max, log_f);
+        double val = pamp_to_display_val(g_spec_avg_pamp[i], i, half, enbw, g_spec_scale_mode);
         double norm_y = (val - y_min) / (y_max - y_min);
         if (norm_y < 0.0) norm_y = 0.0;
         if (norm_y > 1.0) norm_y = 1.0;
-        poly_pts[i].x = padL + (int)lround(((double)i / (double)half) * (double)plotW);
-        poly_pts[i].y = padT + (int)lround((1.0 - norm_y) * (double)plotH);
+        poly_pts[n_pts].x = padL + (int)lround(u * (double)plotW);
+        poly_pts[n_pts].y = padT + (int)lround((1.0 - norm_y) * (double)plotH);
+        n_pts++;
+        if (fi > f_max) break;
     }
-    poly_pts[half + 1].x = padL + plotW;
-    poly_pts[half + 1].y = base_y;
-    poly_pts[half + 2].x = padL;
-    poly_pts[half + 2].y = base_y;
 
-    SelectObject(memDC, GetStockObject(NULL_PEN));
-    SelectObject(memDC, fillBr);
-    Polygon(memDC, poly_pts, half + 3);
+    int base_y = padT + plotH;
+    if (n_pts >= 2) {
+        poly_pts[n_pts].x = poly_pts[n_pts - 1].x;
+        poly_pts[n_pts].y = base_y;
+        poly_pts[n_pts + 1].x = poly_pts[0].x;
+        poly_pts[n_pts + 1].y = base_y;
 
-    SelectObject(memDC, specPen);
-    Polyline(memDC, poly_pts, half + 1);
+        SelectObject(memDC, GetStockObject(NULL_PEN));
+        SelectObject(memDC, fillBr);
+        Polygon(memDC, poly_pts, n_pts + 2);
 
-    /* Маркер пиковой частоты (с параболической интерполяцией) */
+        SelectObject(memDC, specPen);
+        Polyline(memDC, poly_pts, n_pts);
+    }
+
+    /* Маркер пиковой частоты (параболическая интерполяция в лог-мощности) */
     double peak_freq = ((double)peak_bin * f_frame) / (double)n_fft;
     if (peak_bin > 1 && peak_bin < half) {
-        double a = mag[peak_bin - 1], b = mag[peak_bin], c = mag[peak_bin + 1];
+        double a = log(fmax(g_spec_avg_pamp[peak_bin - 1], 1e-18));
+        double b = log(fmax(g_spec_avg_pamp[peak_bin],     1e-18));
+        double c = log(fmax(g_spec_avg_pamp[peak_bin + 1], 1e-18));
         double den = (a - 2.0 * b + c);
         if (fabs(den) > 1e-12) {
             double delta = 0.5 * (a - c) / den;
@@ -1660,31 +2155,474 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
             }
         }
     }
-    double p_val = g_spec_scale_db ? (20.0 * log10(fmax(peak_val, 1e-6))) : peak_val;
-    double p_norm = (p_val - y_min) / (y_max - y_min);
-    if (p_norm < 0.0) p_norm = 0.0;
-    if (p_norm > 1.0) p_norm = 1.0;
-    int px_pk = padL + (int)lround(((double)peak_bin / (double)half) * (double)plotW);
-    int py_pk = padT + (int)lround((1.0 - p_norm) * (double)plotH);
-    HBRUSH pkBr = CreateSolidBrush(RGB(250, 204, 21));
-    HBRUSH oldBr = (HBRUSH)SelectObject(memDC, pkBr);
-    Ellipse(memDC, px_pk - 4, py_pk - 4, px_pk + 5, py_pk + 5);
-    SelectObject(memDC, oldBr);
-    DeleteObject(pkBr);
+    if (peak_freq >= f_min && peak_freq <= f_max) {
+        double p_u = freq_to_norm_x(peak_freq, f_min, f_max, log_f);
+        double p_norm = (peak_val - y_min) / (y_max - y_min);
+        if (p_norm < 0.0) p_norm = 0.0;
+        if (p_norm > 1.0) p_norm = 1.0;
+        int px_pk = padL + (int)lround(p_u * (double)plotW);
+        int py_pk = padT + (int)lround((1.0 - p_norm) * (double)plotH);
+        HBRUSH pkBr = CreateSolidBrush(RGB(250, 204, 21));
+        HBRUSH oldBr = (HBRUSH)SelectObject(memDC, pkBr);
+        Ellipse(memDC, px_pk - 4, py_pk - 4, px_pk + 5, py_pk + 5);
+        SelectObject(memDC, oldBr);
+        DeleteObject(pkBr);
+    }
+
+    /* Интерактивный курсор (перекрестие) */
+    char cur_str[96] = "";
+    if (g_spec_hover &&
+        g_spec_hover_pt.x >= padL && g_spec_hover_pt.x <= padL + plotW &&
+        g_spec_hover_pt.y >= padT && g_spec_hover_pt.y <= padT + plotH) {
+        HPEN curPen = CreatePen(PS_DASH, 1, RGB(148, 163, 184));
+        SelectObject(memDC, curPen);
+        MoveToEx(memDC, g_spec_hover_pt.x, padT, NULL);
+        LineTo(memDC, g_spec_hover_pt.x, padT + plotH);
+        MoveToEx(memDC, padL, g_spec_hover_pt.y, NULL);
+        LineTo(memDC, padL + plotW, g_spec_hover_pt.y);
+        DeleteObject(curPen);
+
+        double cu = (double)(g_spec_hover_pt.x - padL) / (double)plotW;
+        double cf = norm_x_to_freq(cu, f_min, f_max, log_f);
+        int cbin = (int)lround((cf * (double)n_fft) / f_frame);
+        if (cbin < 0) cbin = 0;
+        if (cbin > half) cbin = half;
+        double cv = pamp_to_display_val(g_spec_avg_pamp[cbin], cbin, half, enbw, g_spec_scale_mode);
+        char cf_s[28];
+        format_freq_u8(cf, cf_s, sizeof(cf_s), false);
+        const char *u_y = (g_spec_scale_mode == 0) ? tr("В", "V") :
+                          (g_spec_scale_mode == 1) ? tr("дБВ", "dBV") :
+                          (g_spec_scale_mode == 2) ? tr("дБВ/√Гц", "dBV/√Hz") : tr("В/√Гц", "V/√Hz");
+        snprintf(cur_str, sizeof(cur_str), " | %s: %s (%.3g %s)", tr("Курсор", "Cursor"), cf_s, cv, u_y);
+    }
 
     RestoreDC(memDC, savedDC);
     SelectObject(memDC, oldPen);
     DeleteObject(specPen);
     DeleteObject(fillBr);
     DeleteObject(gridPen);
+    DeleteObject(minorPen);
     DeleteObject(axisPen);
 
-    double peak_db = 20.0 * log10(fmax(peak_val, 1e-6));
-    char hdr[192];
+    const char *unit_y = (g_spec_scale_mode == 0) ? tr("В", "V") :
+                         (g_spec_scale_mode == 1) ? tr("дБВ", "dBV") :
+                         (g_spec_scale_mode == 2) ? tr("дБВ/√Гц", "dBV/√Hz") : tr("В/√Гц", "V/√Hz");
+    char s_df[28], s_fs[28], s_pk[28];
+    format_freq_u8(f_frame / (double)n_fft, s_df, sizeof(s_df), false);
+    format_freq_u8(f_frame, s_fs, sizeof(s_fs), false);
+    format_freq_u8(peak_freq, s_pk, sizeof(s_pk), false);
+
+    char hdr[320];
     snprintf(hdr, sizeof(hdr),
-             tr("2D СПЕКТР LCH%u | N=%d (df=%.2f Гц) | fs=%.0f Гц | Пик: %.2f Гц (%.3f В / %+.1f дБ)",
-                "2D FFT LCH%u | N=%d (df=%.2f Hz) | fs=%.0f Hz | Peak: %.2f Hz (%.3f V / %+.1f dB)"),
-             ch, n_fft, f_frame / (double)n_fft, f_frame, peak_freq, peak_val, peak_db);
+             tr("2D LCH%u | N=%d (df=%s) | fs=%s | Уср=%u | Пик: %s (%.3g %s)%s",
+                "2D LCH%u | N=%d (df=%s) | fs=%s | Avg=%u | Peak: %s (%.3g %s)%s"),
+             ch, n_fft, s_df, s_fs, g_spec_avg_count, s_pk, peak_val, unit_y, cur_str);
+    SetTextColor(memDC, RGB(226, 232, 240));
+    text_out_u8(memDC, padL, 7, hdr);
+}
+
+/* ==================== ИЗМЕРЕНИЕ АЧХ И ФЧХ В ПОЛОСЕ ЧАСТОТ (БОДЕ) ==================== */
+static void draw_bode_frf(HDC memDC, int w, int h, uint32_t ch_in, uint32_t ch_out, double f_frame,
+                          const double *snap_x, const double *snap_y, uint32_t snap_cnt, uint64_t snap_seq) {
+    int padL = 74, padR = 20, padT = 32, padB = 34, gapH = 26;
+    int plotW = w - padL - padR;
+    int totalH = h - padT - padB - gapH;
+    if (plotW <= 20 || totalH <= 60) return;
+
+    int magH = (totalH * 52) / 100;
+    int phsH = totalH - magH;
+    int magT = padT;
+    int phsT = padT + magH + gapH;
+
+    int n_fft = get_spec_fft_size();
+    int half = n_fft / 2;
+    uint32_t avail = (snap_cnt < (uint32_t)n_fft) ? snap_cnt : (uint32_t)n_fft;
+
+    double w_sum = 0.0, w_sq = 0.0;
+    build_window_lut(g_spec_win_type, (int)avail, g_win_lut, &w_sum, &w_sq);
+
+    bool params_changed = (g_frf_ch_in != ch_in || g_frf_ch_out != ch_out ||
+                           g_frf_nfft != n_fft || g_frf_win != g_spec_win_type ||
+                           g_frf_avg_mode_c != g_spec_avg_mode || g_frf_dc != g_spec_remove_dc ||
+                           fabs(g_frf_fs - f_frame) > 1e-6);
+    if (params_changed) {
+        g_frf_count = 0;
+        g_frf_last_seq = (uint64_t)-1;
+        g_frf_ch_in = ch_in;
+        g_frf_ch_out = ch_out;
+        g_frf_nfft = n_fft;
+        g_frf_win = g_spec_win_type;
+        g_frf_avg_mode_c = g_spec_avg_mode;
+        g_frf_dc = g_spec_remove_dc;
+        g_frf_fs = f_frame;
+    }
+
+    if (snap_seq != g_frf_last_seq || g_frf_count == 0) {
+        bool use_welch = (g_spec_avg_mode != 0) && (snap_cnt >= (uint32_t)n_fft);
+        uint32_t step = (uint32_t)(n_fft / 4);
+        if (step < 1U) step = 1U;
+        uint32_t n_segs = use_welch ? (1U + (snap_cnt - (uint32_t)n_fft) / step) : 1U;
+        if (n_segs > SPEC_WELCH_MAX_SEGS) n_segs = SPEC_WELCH_MAX_SEGS;
+
+        for (int i = 0; i <= half; i++) {
+            g_frf_inst_sxx[i] = 0.0;
+            g_frf_inst_syy[i] = 0.0;
+            g_frf_inst_syx_re[i] = 0.0;
+            g_frf_inst_syx_im[i] = 0.0;
+        }
+
+        for (uint32_t s = 0; s < n_segs; s++) {
+            uint32_t seg_len = use_welch ? (uint32_t)n_fft : avail;
+            uint32_t end_k = snap_cnt - s * step;
+            uint32_t start_k = end_k - seg_len;
+            compute_fft_segment(snap_x, start_k, seg_len, n_fft, g_win_lut, w_sum, g_spec_remove_dc, g_fft_re,  g_fft_im);
+            compute_fft_segment(snap_y, start_k, seg_len, n_fft, g_win_lut, w_sum, g_spec_remove_dc, g_fft_re2, g_fft_im2);
+            for (int i = 0; i <= half; i++) {
+                double xr = g_fft_re[i],  xi = g_fft_im[i];
+                double yr = g_fft_re2[i], yi = g_fft_im2[i];
+                g_frf_inst_sxx[i]    += xr * xr + xi * xi;
+                g_frf_inst_syy[i]    += yr * yr + yi * yi;
+                /* Y * conj(X) = (yr + j*yi)*(xr - j*xi) */
+                g_frf_inst_syx_re[i] += yr * xr + yi * xi;
+                g_frf_inst_syx_im[i] += yi * xr - yr * xi;
+            }
+        }
+        double inv_m = 1.0 / (double)n_segs;
+        for (int i = 0; i <= half; i++) {
+            g_frf_inst_sxx[i]    *= inv_m;
+            g_frf_inst_syy[i]    *= inv_m;
+            g_frf_inst_syx_re[i] *= inv_m;
+            g_frf_inst_syx_im[i] *= inv_m;
+        }
+
+        if (g_frf_count == 0 || g_spec_avg_mode == 0) {
+            memcpy(g_frf_sxx,    g_frf_inst_sxx,    (size_t)(half + 1) * sizeof(double));
+            memcpy(g_frf_syy,    g_frf_inst_syy,    (size_t)(half + 1) * sizeof(double));
+            memcpy(g_frf_syx_re, g_frf_inst_syx_re, (size_t)(half + 1) * sizeof(double));
+            memcpy(g_frf_syx_im, g_frf_inst_syx_im, (size_t)(half + 1) * sizeof(double));
+            g_frf_count = 1;
+        } else {
+            g_frf_count++;
+            /* В режимах Накопление (4) и Макс. удерж. (5) накапливаем взаимный спектр для свип-измерения АЧХ/ФЧХ */
+            double n_eff = (g_spec_avg_mode == 1) ? 4.0 : (g_spec_avg_mode == 2) ? 16.0 :
+                           (g_spec_avg_mode == 3) ? 64.0 : (double)g_frf_count;
+            if ((double)g_frf_count < n_eff) n_eff = (double)g_frf_count;
+            double alpha = 1.0 / n_eff;
+            double om = 1.0 - alpha;
+            for (int i = 0; i <= half; i++) {
+                g_frf_sxx[i]    = om * g_frf_sxx[i]    + alpha * g_frf_inst_sxx[i];
+                g_frf_syy[i]    = om * g_frf_syy[i]    + alpha * g_frf_inst_syy[i];
+                g_frf_syx_re[i] = om * g_frf_syx_re[i] + alpha * g_frf_inst_syx_re[i];
+                g_frf_syx_im[i] = om * g_frf_syx_im[i] + alpha * g_frf_inst_syx_im[i];
+            }
+        }
+        g_frf_last_seq = snap_seq;
+    }
+
+    double f_min = 0.0, f_max = f_frame * 0.5;
+    get_effective_freq_bounds(f_frame, n_fft, &f_min, &f_max);
+    bool log_f = (g_spec_freq_log != 0);
+    bool mag_db = (g_spec_scale_mode == 1 || g_spec_scale_mode == 2);
+
+    static double h_mag[SPEC_MAX_FFT / 2 + 1];
+    static double h_phs[SPEC_MAX_FFT / 2 + 1];
+    static double h_coh[SPEC_MAX_FFT / 2 + 1];
+
+    double dt_mux = (g_spec_mux_comp && g_dev.adc_freq_acq > 1.0)
+        ? (((double)ch_out - (double)ch_in) / g_dev.adc_freq_acq) : 0.0;
+
+    double max_sxx = 0.0;
+    for (int i = 1; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        if (fi >= f_min && fi <= f_max && g_frf_sxx[i] > max_sxx) max_sxx = g_frf_sxx[i];
+    }
+    double sxx_floor = max_sxx * 1e-6;
+    if (sxx_floor < 1e-16) sxx_floor = 1e-16;
+
+    double band_gmax = -1e30, band_gmin = 1e30;
+    double phs_min = 1e30, phs_max = -1e30;
+    int valid_bins = 0;
+    double prev_phs = 0.0;
+    bool has_prev_phs = false;
+
+    for (int i = 0; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        double sxx = g_frf_sxx[i];
+        double syy = g_frf_syy[i];
+        double re  = g_frf_syx_re[i];
+        double im  = g_frf_syx_im[i];
+        double syx2 = re * re + im * im;
+
+        double coh = (sxx > 1e-18 && syy > 1e-18) ? (syx2 / (sxx * syy)) : 0.0;
+        if (coh < 0.0) coh = 0.0;
+        if (coh > 1.0) coh = 1.0;
+        if (sxx < sxx_floor) coh *= 0.1;
+        h_coh[i] = coh;
+
+        double gain = (sxx > 1e-18) ? (sqrt(syx2) / sxx) : 0.0;
+        h_mag[i] = mag_db ? (20.0 * log10(fmax(gain, 1e-5))) : gain;
+
+        double ph = atan2(im, re) - 2.0 * M_PI * fi * dt_mux;
+        while (ph >  M_PI) ph -= 2.0 * M_PI;
+        while (ph <= -M_PI) ph += 2.0 * M_PI;
+        double deg = ph * (180.0 / M_PI);
+
+        if (fi >= f_min && fi <= f_max && i >= 1) {
+            if (g_spec_phase_unwrap && coh >= 0.20) {
+                if (has_prev_phs) {
+                    while (deg - prev_phs >  180.0) deg -= 360.0;
+                    while (deg - prev_phs < -180.0) deg += 360.0;
+                }
+                prev_phs = deg;
+                has_prev_phs = true;
+            }
+            if (coh >= 0.25) {
+                if (h_mag[i] > band_gmax) band_gmax = h_mag[i];
+                if (h_mag[i] < band_gmin) band_gmin = h_mag[i];
+                if (deg < phs_min) phs_min = deg;
+                if (deg > phs_max) phs_max = deg;
+                valid_bins++;
+            }
+        }
+        h_phs[i] = deg;
+    }
+
+    /* Поиск частоты среза -3 дБ в полосе */
+    double f_cut3 = -1.0;
+    if (mag_db && valid_bins >= 2) {
+        double thresh3 = band_gmax - 3.0;
+        bool seen_above = false;
+        for (int i = 1; i <= half; i++) {
+            double fi = ((double)i * f_frame) / (double)n_fft;
+            if (fi < f_min || fi > f_max || h_coh[i] < 0.25) continue;
+            if (h_mag[i] >= thresh3) {
+                seen_above = true;
+            } else if (seen_above) {
+                f_cut3 = fi;
+                break;
+            }
+        }
+    }
+
+    /* Диапазоны осей Y для АЧХ и ФЧХ */
+    double y_min = g_spec_y_min, y_max = g_spec_y_max;
+    if (g_spec_auto_y) {
+        if (mag_db) {
+            if (valid_bins > 0) {
+                y_max = ceil((band_gmax + 6.0) / 10.0) * 10.0;
+                y_min = floor((band_gmin - 10.0) / 10.0) * 10.0;
+                if (y_max - y_min < 30.0) y_min = y_max - 30.0;
+                if (y_min < -100.0) y_min = -100.0;
+                if (y_max > 60.0) y_max = 60.0;
+            } else {
+                y_min = -60.0;
+                y_max = 20.0;
+            }
+        } else {
+            y_min = 0.0;
+            y_max = (valid_bins > 0 && band_gmax > 0.05) ? (band_gmax * 1.25) : 2.0;
+        }
+    } else if (y_max <= y_min + 1e-6) {
+        y_max = y_min + (mag_db ? 60.0 : 2.0);
+    }
+
+    double p_min = -180.0, p_max = 180.0;
+    if (g_spec_phase_unwrap && valid_bins > 0) {
+        p_min = floor((phs_min - 30.0) / 90.0) * 90.0;
+        p_max = ceil((phs_max + 30.0) / 90.0) * 90.0;
+        if (p_max - p_min < 180.0) {
+            p_min -= 90.0;
+            p_max += 90.0;
+        }
+    }
+
+    g_spec_last_plot_rc.left = padL;
+    g_spec_last_plot_rc.top = magT;
+    g_spec_last_plot_rc.right = padL + plotW;
+    g_spec_last_plot_rc.bottom = phsT + phsH;
+    g_spec_last_view_fmin = f_min;
+    g_spec_last_view_fmax = f_max;
+    g_spec_last_view_ymin = y_min;
+    g_spec_last_view_ymax = y_max;
+    sync_spec_scale_edits(f_min, f_max, y_min, y_max);
+
+    HPEN gridPen  = CreatePen(PS_DOT, 1, RGB(42, 52, 66));
+    HPEN minorPen = CreatePen(PS_DOT, 1, RGB(26, 33, 44));
+    HPEN axisPen  = CreatePen(PS_SOLID, 1, RGB(82, 96, 115));
+    HPEN refPen   = CreatePen(PS_DASH, 1, RGB(100, 116, 139));
+    HPEN oldPen   = (HPEN)SelectObject(memDC, gridPen);
+    SetBkMode(memDC, TRANSPARENT);
+    SelectObject(memDC, hFontMono);
+    SetTextColor(memDC, RGB(148, 163, 184));
+
+    /* --- Сетка верхнего графика (АЧХ) --- */
+    for (int i = 0; i <= 4; i++) {
+        int y = magT + (magH * i) / 4;
+        SelectObject(memDC, (i == 4) ? axisPen : gridPen);
+        MoveToEx(memDC, padL, y, NULL);
+        LineTo(memDC, padL + plotW, y);
+        double vl = y_max - ((y_max - y_min) * (double)i) / 4.0;
+        char lbl[24];
+        if (mag_db) snprintf(lbl, sizeof(lbl), "%+5.1fdB", vl);
+        else        snprintf(lbl, sizeof(lbl), "%6.2f", vl);
+        text_out_u8(memDC, 4, y - 7, lbl);
+    }
+    draw_freq_grid(memDC, padL, magT, plotW, magH, f_min, f_max, log_f, false, gridPen, minorPen, axisPen);
+
+    /* Опорная линия 0 дБ (или 1.0 V/V) */
+    double ref_v = mag_db ? 0.0 : 1.0;
+    if (ref_v > y_min && ref_v < y_max) {
+        int ry = magT + (int)lround((1.0 - (ref_v - y_min) / (y_max - y_min)) * (double)magH);
+        SelectObject(memDC, refPen);
+        MoveToEx(memDC, padL, ry, NULL);
+        LineTo(memDC, padL + plotW, ry);
+    }
+
+    /* --- Сетка нижнего графика (ФЧХ) --- */
+    for (int i = 0; i <= 4; i++) {
+        int y = phsT + (phsH * i) / 4;
+        SelectObject(memDC, (i == 4) ? axisPen : gridPen);
+        MoveToEx(memDC, padL, y, NULL);
+        LineTo(memDC, padL + plotW, y);
+        double pl = p_max - ((p_max - p_min) * (double)i) / 4.0;
+        char lbl[24];
+        snprintf(lbl, sizeof(lbl), "%+5.0f°", pl);
+        text_out_u8(memDC, 8, y - 7, lbl);
+    }
+    draw_freq_grid(memDC, padL, phsT, plotW, phsH, f_min, f_max, log_f, true, gridPen, minorPen, axisPen);
+
+    /* Подписи осей графиков */
+    SetTextColor(memDC, RGB(56, 189, 248));
+    text_out_u8(memDC, padL + 6, magT + 3,
+                mag_db ? tr("АЧХ |H(f)|, дБ", "AFC |H(f)|, dB")
+                       : tr("АЧХ |H(f)|, В/В", "AFC |H(f)|, V/V"));
+    SetTextColor(memDC, RGB(74, 222, 128));
+    text_out_u8(memDC, padL + 6, phsT + 3,
+                g_spec_phase_unwrap ? tr("ФЧХ ∠H(f), град (разверн.)", "PFC ∠H(f), deg (unwrapped)")
+                                    : tr("ФЧХ ∠H(f), град [-180°..+180°]", "PFC ∠H(f), deg [-180°..+180°]"));
+
+    /* --- Отрисовка кривых АЧХ и ФЧХ с цветовой индикацией когерентности --- */
+    HPEN magHiPen  = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
+    HPEN magLoPen  = CreatePen(PS_SOLID, 1, RGB(51, 65, 85));
+    HPEN phsHiPen  = CreatePen(PS_SOLID, 2, RGB(74, 222, 128));
+    HPEN phsLoPen  = CreatePen(PS_SOLID, 1, RGB(51, 65, 85));
+
+    /* АЧХ */
+    int savedMag = SaveDC(memDC);
+    IntersectClipRect(memDC, padL, magT, padL + plotW + 1, magT + magH + 1);
+    bool have_prev = false;
+    int px_prev = 0, py_prev = 0;
+    for (int i = 1; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        if (fi < f_min * 0.98) continue;
+        double u = freq_to_norm_x(fi, f_min, f_max, log_f);
+        double ny = (h_mag[i] - y_min) / (y_max - y_min);
+        if (ny < 0.0) ny = 0.0;
+        if (ny > 1.0) ny = 1.0;
+        int px = padL + (int)lround(u * (double)plotW);
+        int py = magT + (int)lround((1.0 - ny) * (double)magH);
+        if (have_prev) {
+            bool hi = (h_coh[i] >= 0.25 && h_coh[i - 1] >= 0.25);
+            SelectObject(memDC, hi ? magHiPen : magLoPen);
+            MoveToEx(memDC, px_prev, py_prev, NULL);
+            LineTo(memDC, px, py);
+        }
+        px_prev = px; py_prev = py; have_prev = true;
+        if (fi > f_max) break;
+    }
+    if (f_cut3 > f_min && f_cut3 < f_max) {
+        double cu = freq_to_norm_x(f_cut3, f_min, f_max, log_f);
+        int cx = padL + (int)lround(cu * (double)plotW);
+        HPEN cutPen = CreatePen(PS_DASH, 1, RGB(250, 204, 21));
+        SelectObject(memDC, cutPen);
+        MoveToEx(memDC, cx, magT, NULL);
+        LineTo(memDC, cx, magT + magH);
+        DeleteObject(cutPen);
+    }
+    RestoreDC(memDC, savedMag);
+
+    /* ФЧХ */
+    int savedPhs = SaveDC(memDC);
+    IntersectClipRect(memDC, padL, phsT, padL + plotW + 1, phsT + phsH + 1);
+    have_prev = false;
+    for (int i = 1; i <= half; i++) {
+        double fi = ((double)i * f_frame) / (double)n_fft;
+        if (fi < f_min * 0.98) continue;
+        double u = freq_to_norm_x(fi, f_min, f_max, log_f);
+        double np = (h_phs[i] - p_min) / (p_max - p_min);
+        if (np < 0.0) np = 0.0;
+        if (np > 1.0) np = 1.0;
+        int px = padL + (int)lround(u * (double)plotW);
+        int py = phsT + (int)lround((1.0 - np) * (double)phsH);
+        if (have_prev) {
+            bool wrap_jump = (!g_spec_phase_unwrap && fabs(h_phs[i] - h_phs[i - 1]) > 180.0);
+            if (!wrap_jump) {
+                bool hi = (h_coh[i] >= 0.25 && h_coh[i - 1] >= 0.25);
+                SelectObject(memDC, hi ? phsHiPen : phsLoPen);
+                MoveToEx(memDC, px_prev, py_prev, NULL);
+                LineTo(memDC, px, py);
+            }
+        }
+        px_prev = px; py_prev = py; have_prev = true;
+        if (fi > f_max) break;
+    }
+    RestoreDC(memDC, savedPhs);
+
+    /* Синхронизированный курсор по обоим графикам Боде */
+    char cur_str[128] = "";
+    if (g_spec_hover &&
+        g_spec_hover_pt.x >= padL && g_spec_hover_pt.x <= padL + plotW &&
+        g_spec_hover_pt.y >= magT && g_spec_hover_pt.y <= phsT + phsH) {
+        HPEN curPen = CreatePen(PS_DASH, 1, RGB(148, 163, 184));
+        SelectObject(memDC, curPen);
+        MoveToEx(memDC, g_spec_hover_pt.x, magT, NULL);
+        LineTo(memDC, g_spec_hover_pt.x, magT + magH);
+        MoveToEx(memDC, g_spec_hover_pt.x, phsT, NULL);
+        LineTo(memDC, g_spec_hover_pt.x, phsT + phsH);
+        DeleteObject(curPen);
+
+        double cu = (double)(g_spec_hover_pt.x - padL) / (double)plotW;
+        double cf = norm_x_to_freq(cu, f_min, f_max, log_f);
+        int cbin = (int)lround((cf * (double)n_fft) / f_frame);
+        if (cbin < 1) cbin = 1;
+        if (cbin > half) cbin = half;
+        char cf_s[28];
+        format_freq_u8(cf, cf_s, sizeof(cf_s), false);
+        snprintf(cur_str, sizeof(cur_str),
+                 mag_db ? " | %s: %s, %+.1fdB, %+.1f°, γ²=%.2f"
+                        : " | %s: %s, %.3f, %+.1f°, γ²=%.2f",
+                 tr("Курс.", "Cur"), cf_s, h_mag[cbin], h_phs[cbin], h_coh[cbin]);
+    }
+
+    SelectObject(memDC, oldPen);
+    DeleteObject(magHiPen);
+    DeleteObject(magLoPen);
+    DeleteObject(phsHiPen);
+    DeleteObject(phsLoPen);
+    DeleteObject(gridPen);
+    DeleteObject(minorPen);
+    DeleteObject(axisPen);
+    DeleteObject(refPen);
+
+    char s_f1[28], s_f2[28], s_fc[48] = "";
+    format_freq_u8(f_min, s_f1, sizeof(s_f1), true);
+    format_freq_u8(f_max, s_f2, sizeof(s_f2), true);
+    if (f_cut3 > 0.0) {
+        char fcs[24];
+        format_freq_u8(f_cut3, fcs, sizeof(fcs), false);
+        snprintf(s_fc, sizeof(s_fc), " | f(-3dB)=%s", fcs);
+    }
+    char g_str[48] = "";
+    if (valid_bins > 0) {
+        if (mag_db) snprintf(g_str, sizeof(g_str), " | G=[%+.1f..%+.1f]dB", band_gmin, band_gmax);
+        else        snprintf(g_str, sizeof(g_str), " | G=[%.2f..%.2f]", band_gmin, band_gmax);
+    }
+
+    char hdr[360];
+    snprintf(hdr, sizeof(hdr),
+             tr("АЧХ/ФЧХ LCH%u->LCH%u | [%s..%s] | N=%d Уср=%u%s%s%s",
+                "AFC/PFC LCH%u->LCH%u | [%s..%s] | N=%d Avg=%u%s%s%s"),
+             ch_in, ch_out, s_f1, s_f2, n_fft, g_frf_count, g_str, s_fc, cur_str);
     SetTextColor(memDC, RGB(226, 232, 240));
     text_out_u8(memDC, padL, 7, hdr);
 }
@@ -1697,8 +2635,9 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
     int n_fft = get_spec_fft_size();
     int half = n_fft / 2;
     double f_nyq = f_frame * 0.5;
+    bool is_db = (g_spec_scale_mode == 1 || g_spec_scale_mode == 2);
 
-    /* Кэш 3D STFT-сетки по монотонному счетчику версий буфера (без коллизий по head) */
+    /* Кэш 3D STFT-сетки по монотонному счетчику версий буфера */
     static double   s_grid_val[SPEC_3D_SLICES][SPEC_3D_FBINS];
     static double   s_max_val = 0.0, s_peak_freq = 0.0, s_peak_amp = 0.0;
     static uint64_t s_c_seq = (uint64_t)-1;
@@ -1710,10 +2649,9 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
     if (s_c_seq != snap_seq || s_c_ch != ch ||
         s_c_nfft != n_fft || s_c_win != g_spec_win_type || s_c_dc != g_spec_remove_dc ||
         fabs(s_c_fframe - f_frame) > 1e-6) {
-        double win_lut[SPEC_MAX_FFT];
         double w_sum = 0.0;
         int cached_m = -1;
-        double mag[SPEC_MAX_FFT / 2 + 1];
+        static double mag[SPEC_MAX_FFT / 2 + 1];
 
         s_max_val = 0.0;
         s_peak_freq = 0.0;
@@ -1724,18 +2662,18 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
             uint32_t start_k = 0;
             if (snap_cnt >= (uint32_t)n_fft) {
                 slice_cnt = (uint32_t)n_fft;
-                start_k = (uint32_t)((s * (int)(snap_cnt - (uint32_t)n_fft)) / (SPEC_3D_SLICES - 1));
+                start_k = (uint32_t)(((uint64_t)s * (uint64_t)(snap_cnt - (uint32_t)n_fft)) / (uint64_t)(SPEC_3D_SLICES - 1));
             } else {
-                uint32_t end_k = 8U + (uint32_t)((s * (int)(snap_cnt - 8U)) / (SPEC_3D_SLICES - 1));
+                uint32_t end_k = 8U + (uint32_t)(((uint64_t)s * (uint64_t)(snap_cnt - 8U)) / (uint64_t)(SPEC_3D_SLICES - 1));
                 if (end_k > snap_cnt) end_k = snap_cnt;
                 slice_cnt = end_k;
                 start_k = 0;
             }
             if ((int)slice_cnt != cached_m) {
-                build_window_lut(g_spec_win_type, (int)slice_cnt, win_lut, &w_sum);
+                build_window_lut(g_spec_win_type, (int)slice_cnt, g_win_lut, &w_sum, NULL);
                 cached_m = (int)slice_cnt;
             }
-            compute_spectrum_slice_buf(snap, start_k, slice_cnt, n_fft, win_lut, w_sum, g_spec_remove_dc, mag);
+            compute_spectrum_slice_buf(snap, start_k, slice_cnt, n_fft, g_win_lut, w_sum, g_spec_remove_dc, mag);
 
             for (int f = 0; f < SPEC_3D_FBINS; f++) {
                 int b0 = (f * (half + 1)) / SPEC_3D_FBINS;
@@ -1770,7 +2708,7 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
     for (int s = 0; s < SPEC_3D_SLICES; s++) {
         for (int f = 0; f < SPEC_3D_FBINS; f++) {
             double hn = 0.0;
-            if (g_spec_scale_db) {
+            if (is_db) {
                 double db = 20.0 * log10(fmax(s_grid_val[s][f], 1e-6));
                 hn = (db - db_floor) / (db_ceil - db_floor);
             } else {
@@ -1849,12 +2787,12 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
     SetTextColor(memDC, RGB(148, 163, 184));
     char flab[32];
     text_out_u8(memDC, b00x - 16, b00y + 6, "0 Hz");
-    snprintf(flab, sizeof(flab), "%.0f Hz", f_nyq);
+    format_freq_u8(f_nyq, flab, sizeof(flab), true);
     text_out_u8(memDC, b10x - 24, b10y + 6, flab);
     text_out_u8(memDC, (b00x + b10x) / 2 - 28, (b00y + b10y) / 2 + 12,
                 tr("Частота", "Freq"));
     text_out_u8(memDC, b01x - 54, b01y, tr("Прошлое", "Past"));
-    text_out_u8(memDC, t01x - 42, t01y - 12, g_spec_scale_db ? "+20dB" : tr("Макс", "Max"));
+    text_out_u8(memDC, t01x - 42, t01y - 12, is_db ? "+20dB" : tr("Макс", "Max"));
 
     int cbX = w - 42, cbW = 14, cbT = 44, cbH = h - 76;
     if (cbH > 40) {
@@ -1867,7 +2805,7 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
             FillRect(memDC, &rline, g_heat_brushes[ci]);
         }
         char ctop[16], cbot[16];
-        if (g_spec_scale_db) {
+        if (is_db) {
             snprintf(ctop, sizeof(ctop), "+20dB");
             snprintf(cbot, sizeof(cbot), "-80dB");
         } else {
@@ -1878,11 +2816,14 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
         text_out_u8(memDC, cbX - 10, cbT + cbH + 4, cbot);
     }
 
-    char hdr[192];
+    char s_fs[28], s_pk[28];
+    format_freq_u8(f_frame, s_fs, sizeof(s_fs), false);
+    format_freq_u8(s_peak_freq, s_pk, sizeof(s_pk), false);
+    char hdr[220];
     snprintf(hdr, sizeof(hdr),
-             tr("3D СПЕКТРОГРАММА LCH%u | N=%d | fs=%.0f Гц | Поворот: %.0f° / %.0f° | Пик: %.1f Гц (%.2f В)",
-                "3D SPECTROGRAM LCH%u | N=%d | fs=%.0f Hz | View: %.0f° / %.0f° | Peak: %.1f Hz (%.2f V)"),
-             ch, n_fft, f_frame, g_spec_yaw, g_spec_pitch, s_peak_freq, s_peak_amp);
+             tr("3D СПЕКТРОГРАММА LCH%u | N=%d | fs=%s | Поворот: %.0f° / %.0f° | Пик: %s (%.2f В)",
+                "3D SPECTROGRAM LCH%u | N=%d | fs=%s | View: %.0f° / %.0f° | Peak: %s (%.2f V)"),
+             ch, n_fft, s_fs, g_spec_yaw, g_spec_pitch, s_pk, s_peak_amp);
     SetTextColor(memDC, RGB(226, 232, 240));
     text_out_u8(memDC, 14, 7, hdr);
 }
@@ -1891,7 +2832,7 @@ static void invalidate_spec_canvas(void) {
     if (!hSpecWnd || !IsWindow(hSpecWnd)) return;
     RECT cl;
     GetClientRect(hSpecWnd, &cl);
-    RECT canvas = {0, 38, cl.right, cl.bottom};
+    RECT canvas = {0, SPEC_TOOLBAR_H, cl.right, cl.bottom};
     if (canvas.bottom > canvas.top) {
         InvalidateRect(hSpecWnd, &canvas, FALSE);
     }
@@ -1911,18 +2852,25 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
     FillRect(memDC, &localRc, bgBrush);
     DeleteObject(bgBrush);
 
+    uint32_t lch_cnt = (g_dev.lch_count > 0 && g_dev.lch_count <= STAND_MAX_CHANNELS) ? g_dev.lch_count : 1;
     uint32_t ch = g_spec_ch;
-    if (ch >= g_dev.lch_count) ch = 0;
+    if (ch >= lch_cnt) ch = 0;
+    uint32_t ch_out = g_spec_ch_out;
+    if (ch_out >= lch_cnt) ch_out = (lch_cnt > 1) ? 1 : 0;
 
-    static double snap[SCOPE_HISTORY_LEN];
+    static double snap[SPEC_HISTORY_LEN];
+    static double snap_y[SPEC_HISTORY_LEN];
     uint32_t snap_cnt = 0;
     uint64_t snap_seq = 0;
+    bool need_y = (g_spec_mode == 2);
+
     if (g_cs_init) EnterCriticalSection(&g_trace_cs);
-    snap_cnt = g_trace_count;
+    snap_cnt = g_spec_count;
     snap_seq = g_trace_seq;
     for (uint32_t k = 0; k < snap_cnt; k++) {
-        uint32_t idx = (g_trace_head + SCOPE_HISTORY_LEN - snap_cnt + k) % SCOPE_HISTORY_LEN;
-        snap[k] = g_trace_buf[ch][idx];
+        uint32_t idx = (g_spec_head + SPEC_HISTORY_LEN - snap_cnt + k) % SPEC_HISTORY_LEN;
+        snap[k] = g_spec_buf[ch][idx];
+        if (need_y) snap_y[k] = g_spec_buf[ch_out][idx];
     }
     if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
 
@@ -1931,8 +2879,8 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
         SelectObject(memDC, hFontUI);
         SetTextColor(memDC, RGB(148, 163, 184));
         const char *msg = !g_dev.is_connected
-            ? tr("Подключите модуль E-502 и запустите опрос для анализа спектра.",
-                 "Connect to E-502 and start acquisition to analyze spectrum.")
+            ? tr("Подключите модуль E-502 и запустите опрос для анализа спектра и АЧХ/ФЧХ.",
+                 "Connect to E-502 and start acquisition to analyze spectrum and AFC/PFC.")
             : tr("Недостаточно отсчетов для БПФ (нужно >= 8). Нажмите «Старт опроса» или «Одиночный кадр».",
                  "Need at least 8 ADC samples for FFT. Press 'Start Polling' or 'Single Frame'.");
         text_out_u8(memDC, 24, h / 2 - 10, msg);
@@ -1941,8 +2889,10 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
 
         if (g_spec_mode == 1) {
             draw_spectrogram_3d(memDC, w, h, ch, f_frame, snap, snap_cnt, snap_seq);
+        } else if (g_spec_mode == 2) {
+            draw_bode_frf(memDC, w, h, ch, ch_out, f_frame, snap, snap_y, snap_cnt, snap_seq);
         } else {
-            draw_spectrum_2d(memDC, w, h, ch, f_frame, snap, snap_cnt);
+            draw_spectrum_2d(memDC, w, h, ch, f_frame, snap, snap_cnt, snap_seq);
         }
     }
 
@@ -1950,29 +2900,52 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
     BitBlt(hdc, rc->left, rc->top, w, h, memDC, 0, 0, SRCCOPY);
 }
 
+static void update_spec_ctrl_states(void) {
+    if (!hSpecWnd || !IsWindow(hSpecWnd)) return;
+    bool is_3d   = (g_spec_mode == 1);
+    bool is_bode = (g_spec_mode == 2);
+    EnableWindow(hSpecCmbChOut,  is_bode);
+    EnableWindow(hSpecBtnReset3D, is_3d);
+    EnableWindow(hSpecChkUnwrap, is_bode);
+    EnableWindow(hSpecCmbFScale, !is_3d);
+    EnableWindow(hSpecEdtFMin,   !is_3d);
+    EnableWindow(hSpecEdtFMax,   !is_3d);
+    EnableWindow(hSpecChkAutoY,  !is_3d);
+    EnableWindow(hSpecEdtYMin,   !is_3d && !g_spec_auto_y);
+    EnableWindow(hSpecEdtYMax,   !is_3d && !g_spec_auto_y);
+    EnableWindow(hSpecBtnApplyScale, !is_3d);
+    EnableWindow(hSpecBtnAutoScale,  !is_3d);
+    set_text_u8(hSpecLblCh, is_bode ? tr("Вход X:", "In X:") : tr("Канал:", "Ch:"));
+}
+
 static void sync_spec_channels(void) {
     if (!hSpecCmbCh) return;
     SendMessageW(hSpecCmbCh, CB_RESETCONTENT, 0, 0);
+    if (hSpecCmbChOut) SendMessageW(hSpecCmbChOut, CB_RESETCONTENT, 0, 0);
     uint32_t cnt = (g_dev.lch_count > 0 && g_dev.lch_count <= STAND_MAX_CHANNELS) ? g_dev.lch_count : 1;
     for (uint32_t c = 0; c < cnt; c++) {
         char buf[24];
         snprintf(buf, sizeof(buf), "LCH %u", c);
         cb_add_u8(hSpecCmbCh, buf);
+        if (hSpecCmbChOut) cb_add_u8(hSpecCmbChOut, buf);
     }
     if (g_spec_ch >= cnt) g_spec_ch = 0;
+    if (g_spec_ch_out >= cnt) g_spec_ch_out = (cnt > 1) ? 1 : 0;
     SendMessageW(hSpecCmbCh, CB_SETCURSEL, (WPARAM)g_spec_ch, 0);
+    if (hSpecCmbChOut) SendMessageW(hSpecCmbChOut, CB_SETCURSEL, (WPARAM)g_spec_ch_out, 0);
 }
 
 static void apply_spec_language(void) {
     if (!hSpecWnd || !IsWindow(hSpecWnd)) return;
-    set_text_u8(hSpecWnd, tr("Анализатор спектра сигнала (БПФ 2D / 3D Спектрограмма) — L-Card E-502",
-                             "Signal Spectrum Analyzer (2D FFT / 3D Spectrogram) — L-Card E-502"));
-    set_text_u8(hSpecLblCh, tr("Канал:", "Channel:"));
+    set_text_u8(hSpecWnd, tr("Анализатор спектра, СПМ и АЧХ/ФЧХ (Боде) — L-Card E-502",
+                             "Spectrum, PSD & AFC/PFC (Bode) Analyzer — L-Card E-502"));
+    set_text_u8(hSpecLblChOut, tr("Выход Y:", "Out Y:"));
     set_text_u8(hSpecLblMode, tr("Режим:", "Mode:"));
 
     SendMessageW(hSpecCmbMode, CB_RESETCONTENT, 0, 0);
-    cb_add_u8(hSpecCmbMode, tr("2D Спектр (FFT)", "2D Spectrum (FFT)"));
+    cb_add_u8(hSpecCmbMode, tr("2D Спектр / СПМ", "2D Spectrum / PSD"));
     cb_add_u8(hSpecCmbMode, tr("3D Спектрограмма", "3D Spectrogram"));
+    cb_add_u8(hSpecCmbMode, tr("АЧХ и ФЧХ (Боде)", "AFC & PFC (Bode)"));
     SendMessageW(hSpecCmbMode, CB_SETCURSEL, (WPARAM)g_spec_mode, 0);
 
     set_text_u8(hSpecLblFft, tr("БПФ:", "FFT:"));
@@ -1983,17 +2956,47 @@ static void apply_spec_language(void) {
     cb_add_u8(hSpecCmbWin, tr("Хэмминга", "Hamming"));
     cb_add_u8(hSpecCmbWin, tr("Блэкмана", "Blackman"));
     cb_add_u8(hSpecCmbWin, tr("Прямоуг.", "Rect"));
+    cb_add_u8(hSpecCmbWin, tr("Плоск. верш.", "Flat-Top"));
     SendMessageW(hSpecCmbWin, CB_SETCURSEL, (WPARAM)g_spec_win_type, 0);
+
+    set_text_u8(hSpecLblAvg, tr("Усредн.:", "Avg:"));
+    SendMessageW(hSpecCmbAvg, CB_RESETCONTENT, 0, 0);
+    cb_add_u8(hSpecCmbAvg, tr("Нет (мгнов.)", "Off (Inst)"));
+    cb_add_u8(hSpecCmbAvg, tr("Уэлч + EMA 4", "Welch + EMA 4"));
+    cb_add_u8(hSpecCmbAvg, tr("Уэлч + EMA 16", "Welch + EMA 16"));
+    cb_add_u8(hSpecCmbAvg, tr("Уэлч + EMA 64", "Welch + EMA 64"));
+    cb_add_u8(hSpecCmbAvg, tr("Накопление", "Cumulative"));
+    cb_add_u8(hSpecCmbAvg, tr("Макс. удерж.", "Peak Hold"));
+    SendMessageW(hSpecCmbAvg, CB_SETCURSEL, (WPARAM)g_spec_avg_mode, 0);
+
+    set_text_u8(hSpecBtnResetAvg, tr("Сброс уср.", "Reset Avg"));
+    set_text_u8(hSpecBtnReset3D,  tr("Сброс 3D", "Reset 3D"));
 
     set_text_u8(hSpecLblScale, tr("Шкала:", "Scale:"));
     SendMessageW(hSpecCmbScale, CB_RESETCONTENT, 0, 0);
-    cb_add_u8(hSpecCmbScale, tr("Линейная (В)", "Linear (V)"));
-    cb_add_u8(hSpecCmbScale, tr("Логарифм. (дБ)", "Log (dB)"));
-    SendMessageW(hSpecCmbScale, CB_SETCURSEL, (WPARAM)g_spec_scale_db, 0);
+    cb_add_u8(hSpecCmbScale, tr("Ампл. (В)", "Amp (V)"));
+    cb_add_u8(hSpecCmbScale, tr("Ампл. (дБВ)", "Amp (dBV)"));
+    cb_add_u8(hSpecCmbScale, tr("СПМ (дБВ/√Гц)", "PSD (dBV/√Hz)"));
+    cb_add_u8(hSpecCmbScale, tr("СПМ (В/√Гц)", "ASD (V/√Hz)"));
+    SendMessageW(hSpecCmbScale, CB_SETCURSEL, (WPARAM)g_spec_scale_mode, 0);
 
-    set_text_u8(hSpecChkDc, tr("Убрать DC", "Remove DC"));
-    set_text_u8(hSpecBtnReset3D, tr("Сброс 3D", "Reset 3D"));
-    EnableWindow(hSpecBtnReset3D, g_spec_mode == 1);
+    set_text_u8(hSpecLblFScale, tr("Ось F:", "F-Axis:"));
+    SendMessageW(hSpecCmbFScale, CB_RESETCONTENT, 0, 0);
+    cb_add_u8(hSpecCmbFScale, tr("Лин. F", "Lin F"));
+    cb_add_u8(hSpecCmbFScale, tr("Лог. F", "Log F"));
+    SendMessageW(hSpecCmbFScale, CB_SETCURSEL, (WPARAM)g_spec_freq_log, 0);
+
+    set_text_u8(hSpecLblFMin, "Fmin:");
+    set_text_u8(hSpecLblFMax, "Fmax:");
+    set_text_u8(hSpecChkAutoY, tr("Авто Y", "Auto Y"));
+    set_text_u8(hSpecLblYMin, "Ymin:");
+    set_text_u8(hSpecLblYMax, "Ymax:");
+    set_text_u8(hSpecBtnApplyScale, tr("Прим.", "Apply"));
+    set_text_u8(hSpecBtnAutoScale,  tr("Авто F/Y", "Auto F/Y"));
+    set_text_u8(hSpecChkDc,     tr("Убрать DC", "No DC"));
+    set_text_u8(hSpecChkUnwrap, tr("Разверт. φ", "Unwrap φ"));
+
+    update_spec_ctrl_states();
     invalidate_spec_canvas();
 }
 
@@ -2001,27 +3004,54 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     switch (msg) {
         case WM_CREATE: {
             init_heat_palette();
-            hSpecLblCh    = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 8, 10, 48, 18, 0, hFontUI);
-            hSpecCmbCh    = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 58, 7, 74, 200, ID_SPEC_CMB_CH, hFontUI);
-            hSpecLblMode  = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 140, 10, 46, 18, 0, hFontUI);
-            hSpecCmbMode  = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 188, 7, 148, 120, ID_SPEC_CMB_MODE, hFontBold);
-            hSpecLblFft   = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 344, 10, 34, 18, 0, hFontUI);
-            hSpecCmbFft   = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 380, 7, 64, 180, ID_SPEC_CMB_FFT, hFontUI);
+            /* Строка 1 панели управления (y = 6..30) */
+            hSpecLblCh       = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 8, 10, 48, 18, 0, hFontUI);
+            hSpecCmbCh       = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 58, 7, 68, 220, ID_SPEC_CMB_CH, hFontUI);
+            hSpecLblChOut    = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 132, 10, 50, 18, 0, hFontUI);
+            hSpecCmbChOut    = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 184, 7, 68, 220, ID_SPEC_CMB_CH_OUT, hFontUI);
+            hSpecLblMode     = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 258, 10, 44, 18, 0, hFontUI);
+            hSpecCmbMode     = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 304, 7, 146, 140, ID_SPEC_CMB_MODE, hFontBold);
+            hSpecLblFft      = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 456, 10, 32, 18, 0, hFontUI);
+            hSpecCmbFft      = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL, 490, 7, 66, 220, ID_SPEC_CMB_FFT, hFontUI);
             cb_add_u8(hSpecCmbFft, "64");
             cb_add_u8(hSpecCmbFft, "128");
             cb_add_u8(hSpecCmbFft, "256");
             cb_add_u8(hSpecCmbFft, "512");
             cb_add_u8(hSpecCmbFft, "1024");
             cb_add_u8(hSpecCmbFft, "2048");
+            cb_add_u8(hSpecCmbFft, "4096");
+            cb_add_u8(hSpecCmbFft, "8192");
+            cb_add_u8(hSpecCmbFft, "16384");
             SendMessageW(hSpecCmbFft, CB_SETCURSEL, (WPARAM)g_spec_fft_idx, 0);
 
-            hSpecLblWin   = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 452, 10, 38, 18, 0, hFontUI);
-            hSpecCmbWin   = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 492, 7, 106, 140, ID_SPEC_CMB_WIN, hFontUI);
-            hSpecLblScale = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 606, 10, 46, 18, 0, hFontUI);
-            hSpecCmbScale = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 654, 7, 110, 100, ID_SPEC_CMB_SCALE, hFontUI);
-            hSpecChkDc    = create_ctrl(hwnd, L"BUTTON", "", BS_AUTOCHECKBOX, 772, 9, 86, 20, ID_SPEC_CHK_DC, hFontUI);
+            hSpecLblWin      = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 562, 10, 36, 18, 0, hFontUI);
+            hSpecCmbWin      = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 600, 7, 104, 160, ID_SPEC_CMB_WIN, hFontUI);
+            hSpecLblAvg      = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 710, 10, 52, 18, 0, hFontUI);
+            hSpecCmbAvg      = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 764, 7, 122, 180, ID_SPEC_CMB_AVG, hFontUI);
+            hSpecBtnResetAvg = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 892, 6, 82, 24, ID_SPEC_BTN_RST_AVG, hFontUI);
+            hSpecBtnReset3D  = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 980, 6, 82, 24, ID_SPEC_BTN_RESET3D, hFontUI);
+
+            /* Строка 2 панели управления — гибкий масштаб F и Y (y = 36..62) */
+            hSpecLblScale      = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 8, 40, 48, 18, 0, hFontUI);
+            hSpecCmbScale      = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 58, 37, 126, 140, ID_SPEC_CMB_SCALE, hFontUI);
+            hSpecLblFScale     = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 190, 40, 38, 18, 0, hFontUI);
+            hSpecCmbFScale     = create_ctrl(hwnd, L"COMBOBOX", "", CBS_DROPDOWNLIST, 230, 37, 72, 100, ID_SPEC_CMB_FSCALE, hFontUI);
+            hSpecLblFMin       = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 308, 40, 32, 18, 0, hFontUI);
+            hSpecEdtFMin       = create_ctrl(hwnd, L"EDIT", "0", WS_BORDER | ES_AUTOHSCROLL, 342, 37, 64, 22, ID_SPEC_EDT_FMIN, hFontMono);
+            hSpecLblFMax       = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 410, 40, 34, 18, 0, hFontUI);
+            hSpecEdtFMax       = create_ctrl(hwnd, L"EDIT", "500", WS_BORDER | ES_AUTOHSCROLL, 446, 37, 68, 22, ID_SPEC_EDT_FMAX, hFontMono);
+            hSpecChkAutoY      = create_ctrl(hwnd, L"BUTTON", "", BS_AUTOCHECKBOX, 520, 39, 60, 20, ID_SPEC_CHK_AUTOY, hFontUI);
+            SendMessageW(hSpecChkAutoY, BM_SETCHECK, g_spec_auto_y ? BST_CHECKED : BST_UNCHECKED, 0);
+            hSpecLblYMin       = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 584, 40, 32, 18, 0, hFontUI);
+            hSpecEdtYMin       = create_ctrl(hwnd, L"EDIT", "-100", WS_BORDER | ES_AUTOHSCROLL, 618, 37, 52, 22, ID_SPEC_EDT_YMIN, hFontMono);
+            hSpecLblYMax       = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 674, 40, 34, 18, 0, hFontUI);
+            hSpecEdtYMax       = create_ctrl(hwnd, L"EDIT", "20", WS_BORDER | ES_AUTOHSCROLL, 710, 37, 52, 22, ID_SPEC_EDT_YMAX, hFontMono);
+            hSpecBtnApplyScale = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 768, 36, 56, 24, ID_SPEC_BTN_APPLY, hFontUI);
+            hSpecBtnAutoScale  = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 828, 36, 64, 24, ID_SPEC_BTN_AUTO, hFontUI);
+            hSpecChkDc         = create_ctrl(hwnd, L"BUTTON", "", BS_AUTOCHECKBOX, 898, 39, 76, 20, ID_SPEC_CHK_DC, hFontUI);
             SendMessageW(hSpecChkDc, BM_SETCHECK, g_spec_remove_dc ? BST_CHECKED : BST_UNCHECKED, 0);
-            hSpecBtnReset3D = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 864, 6, 78, 25, ID_SPEC_BTN_RESET3D, hFontUI);
+            hSpecChkUnwrap     = create_ctrl(hwnd, L"BUTTON", "", BS_AUTOCHECKBOX, 978, 39, 86, 20, ID_SPEC_CHK_UNWRAP, hFontUI);
+            SendMessageW(hSpecChkUnwrap, BM_SETCHECK, g_spec_phase_unwrap ? BST_CHECKED : BST_UNCHECKED, 0);
 
             sync_spec_channels();
             return 0;
@@ -2032,26 +3062,84 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (id == ID_SPEC_CMB_CH && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hSpecCmbCh, CB_GETCURSEL, 0, 0);
                 if (sel >= 0) g_spec_ch = (uint32_t)sel;
+                reset_spec_averaging();
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_CMB_CH_OUT && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hSpecCmbChOut, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) g_spec_ch_out = (uint32_t)sel;
+                reset_spec_averaging();
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_CMB_MODE && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hSpecCmbMode, CB_GETCURSEL, 0, 0);
                 if (sel >= 0) g_spec_mode = sel;
-                EnableWindow(hSpecBtnReset3D, g_spec_mode == 1);
+                update_spec_ctrl_states();
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_CMB_FFT && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hSpecCmbFft, CB_GETCURSEL, 0, 0);
                 if (sel >= 0) g_spec_fft_idx = sel;
+                reset_spec_averaging();
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_CMB_WIN && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hSpecCmbWin, CB_GETCURSEL, 0, 0);
                 if (sel >= 0) g_spec_win_type = sel;
+                reset_spec_averaging();
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_CMB_AVG && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hSpecCmbAvg, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) g_spec_avg_mode = sel;
+                reset_spec_averaging();
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_BTN_RST_AVG) {
+                reset_spec_averaging();
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_CMB_SCALE && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(hSpecCmbScale, CB_GETCURSEL, 0, 0);
-                if (sel >= 0) g_spec_scale_db = sel;
+                if (sel >= 0) g_spec_scale_mode = sel;
+                g_spec_autoy_scale_c = -1;
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_CMB_FSCALE && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(hSpecCmbFScale, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) g_spec_freq_log = sel;
+                if (g_spec_freq_log && !g_spec_auto_f && g_spec_f_min <= 0.0) {
+                    g_spec_f_min = fmax(get_effective_sample_rate() / (double)get_spec_fft_size(), 1e-3);
+                }
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_CHK_AUTOY) {
+                g_spec_auto_y = (SendMessageW(hSpecChkAutoY, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                if (!g_spec_auto_y) {
+                    g_spec_y_min = g_spec_last_view_ymin;
+                    g_spec_y_max = g_spec_last_view_ymax;
+                }
+                update_spec_ctrl_states();
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_BTN_APPLY) {
+                double f1 = 0.0, f2 = 0.0;
+                if (parse_freq_edit(hSpecEdtFMin, &f1) && parse_freq_edit(hSpecEdtFMax, &f2) && f2 > f1 && f1 >= 0.0) {
+                    g_spec_auto_f = false;
+                    g_spec_f_min = f1;
+                    g_spec_f_max = f2;
+                }
+                if (!g_spec_auto_y) {
+                    double y1 = 0.0, y2 = 0.0;
+                    if (parse_edit_double(hSpecEdtYMin, &y1) && parse_edit_double(hSpecEdtYMax, &y2) && y2 > y1) {
+                        g_spec_y_min = y1;
+                        g_spec_y_max = y2;
+                    }
+                }
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_BTN_AUTO) {
+                g_spec_auto_f = true;
+                g_spec_auto_y = true;
+                g_spec_autoy_scale_c = -1;
+                SendMessageW(hSpecChkAutoY, BM_SETCHECK, BST_CHECKED, 0);
+                update_spec_ctrl_states();
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_CHK_DC) {
                 g_spec_remove_dc = (SendMessageW(hSpecChkDc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                reset_spec_averaging();
+                invalidate_spec_canvas();
+            } else if (id == ID_SPEC_CHK_UNWRAP) {
+                g_spec_phase_unwrap = (SendMessageW(hSpecChkUnwrap, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 invalidate_spec_canvas();
             } else if (id == ID_SPEC_BTN_RESET3D) {
                 g_spec_yaw = -38.0;
@@ -2060,21 +3148,123 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             return 0;
         }
+        case WM_LBUTTONDBLCLK: {
+            int y = (int)(short)HIWORD(lParam);
+            if (y >= SPEC_TOOLBAR_H) {
+                if (g_spec_mode == 1) {
+                    g_spec_yaw = -38.0;
+                    g_spec_pitch = 28.0;
+                } else {
+                    g_spec_auto_f = true;
+                    g_spec_auto_y = true;
+                    g_spec_autoy_scale_c = -1;
+                    SendMessageW(hSpecChkAutoY, BM_SETCHECK, BST_CHECKED, 0);
+                    update_spec_ctrl_states();
+                }
+                invalidate_spec_canvas();
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            if (g_spec_mode == 1) return 0;
+            POINT pt = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
+            ScreenToClient(hwnd, &pt);
+            int cy = pt.y - SPEC_TOOLBAR_H;
+            if (cy < 0) return 0;
+
+            int delta = (short)HIWORD(wParam);
+            double factor = (delta > 0) ? 0.72 : 1.38;
+            bool shift_held = (LOWORD(wParam) & MK_SHIFT) != 0;
+
+            if (shift_held) {
+                double ymin = g_spec_last_view_ymin;
+                double ymax = g_spec_last_view_ymax;
+                double span = (ymax - ymin) * factor;
+                if (span < 1e-5) span = 1e-5;
+                int ph = g_spec_last_plot_rc.bottom - g_spec_last_plot_rc.top;
+                double v = (ph > 0) ? (1.0 - (double)(cy - g_spec_last_plot_rc.top) / (double)ph) : 0.5;
+                if (v < 0.0) v = 0.0;
+                if (v > 1.0) v = 1.0;
+                double anchor = ymin + v * (ymax - ymin);
+                g_spec_auto_y = false;
+                SendMessageW(hSpecChkAutoY, BM_SETCHECK, BST_UNCHECKED, 0);
+                g_spec_y_min = anchor - v * span;
+                g_spec_y_max = anchor + (1.0 - v) * span;
+                update_spec_ctrl_states();
+            } else {
+                double f_nyq = get_effective_sample_rate() * 0.5;
+                double fmin = g_spec_last_view_fmin;
+                double fmax_v = g_spec_last_view_fmax;
+                int pw = g_spec_last_plot_rc.right - g_spec_last_plot_rc.left;
+                double u = (pw > 0) ? ((double)(pt.x - g_spec_last_plot_rc.left) / (double)pw) : 0.5;
+                if (u < 0.0) u = 0.0;
+                if (u > 1.0) u = 1.0;
+
+                if (g_spec_freq_log) {
+                    double lo = log10(fmax(fmin, 1e-4));
+                    double hi = log10(fmax(fmax_v, fmin * 1.01));
+                    double anchor = lo + u * (hi - lo);
+                    double new_span = (hi - lo) * factor;
+                    if (new_span < 0.05) new_span = 0.05;
+                    if (new_span > 8.0)  new_span = 8.0;
+                    double nlo = anchor - u * new_span;
+                    double nhi = anchor + (1.0 - u) * new_span;
+                    double nf1 = pow(10.0, nlo);
+                    double nf2 = pow(10.0, nhi);
+                    if (nf2 > f_nyq) nf2 = f_nyq;
+                    if (nf1 < 1e-4) nf1 = 1e-4;
+                    if (nf2 > nf1 * 1.02) {
+                        g_spec_auto_f = false;
+                        g_spec_f_min = nf1;
+                        g_spec_f_max = nf2;
+                    }
+                } else {
+                    double anchor = fmin + u * (fmax_v - fmin);
+                    double new_span = (fmax_v - fmin) * factor;
+                    double min_span = fmax(get_effective_sample_rate() / (double)get_spec_fft_size() * 2.0, 1e-3);
+                    if (new_span < min_span) new_span = min_span;
+                    if (new_span >= f_nyq) {
+                        g_spec_auto_f = true;
+                    } else {
+                        double nf1 = anchor - u * new_span;
+                        double nf2 = anchor + (1.0 - u) * new_span;
+                        if (nf1 < 0.0) { nf2 -= nf1; nf1 = 0.0; }
+                        if (nf2 > f_nyq) { nf1 -= (nf2 - f_nyq); nf2 = f_nyq; if (nf1 < 0.0) nf1 = 0.0; }
+                        g_spec_auto_f = false;
+                        g_spec_f_min = nf1;
+                        g_spec_f_max = nf2;
+                    }
+                }
+            }
+            invalidate_spec_canvas();
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT pt = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
-            if (g_spec_mode == 1 && pt.y >= 38) {
-                g_spec_3d_dragging = true;
-                g_spec_drag_pt = pt;
-                g_spec_drag_yaw = g_spec_yaw;
-                g_spec_drag_pitch = g_spec_pitch;
-                SetCapture(hwnd);
+            if (pt.y >= SPEC_TOOLBAR_H) {
+                SetFocus(hwnd);
+                if (g_spec_mode == 1) {
+                    g_spec_3d_dragging = true;
+                    g_spec_drag_pt = pt;
+                    g_spec_drag_yaw = g_spec_yaw;
+                    g_spec_drag_pitch = g_spec_pitch;
+                    SetCapture(hwnd);
+                } else {
+                    g_spec_2d_dragging = true;
+                    g_spec_drag_pt = pt;
+                    g_spec_drag_fmin = g_spec_last_view_fmin;
+                    g_spec_drag_fmax = g_spec_last_view_fmax;
+                    g_spec_drag_ymin = g_spec_last_view_ymin;
+                    g_spec_drag_ymax = g_spec_last_view_ymax;
+                    SetCapture(hwnd);
+                }
             }
             return 0;
         }
         case WM_MOUSEMOVE: {
+            int x = (int)(short)LOWORD(lParam);
+            int y = (int)(short)HIWORD(lParam);
             if (g_spec_3d_dragging) {
-                int x = (int)(short)LOWORD(lParam);
-                int y = (int)(short)HIWORD(lParam);
                 g_spec_yaw = g_spec_drag_yaw + (double)(x - g_spec_drag_pt.x) * 0.45;
                 g_spec_pitch = g_spec_drag_pitch + (double)(y - g_spec_drag_pt.y) * 0.35;
                 while (g_spec_yaw > 180.0)  g_spec_yaw -= 360.0;
@@ -2082,23 +3272,81 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (g_spec_pitch < 5.0)  g_spec_pitch = 5.0;
                 if (g_spec_pitch > 85.0) g_spec_pitch = 85.0;
                 invalidate_spec_canvas();
+            } else if (g_spec_2d_dragging) {
+                int pw = g_spec_last_plot_rc.right - g_spec_last_plot_rc.left;
+                if (pw > 10) {
+                    double dx = (double)(x - g_spec_drag_pt.x) / (double)pw;
+                    double f_nyq = get_effective_sample_rate() * 0.5;
+                    if (g_spec_freq_log) {
+                        double lo = log10(fmax(g_spec_drag_fmin, 1e-4));
+                        double hi = log10(fmax(g_spec_drag_fmax, g_spec_drag_fmin * 1.01));
+                        double shift = -dx * (hi - lo);
+                        double nf1 = pow(10.0, lo + shift);
+                        double nf2 = pow(10.0, hi + shift);
+                        if (nf1 >= 1e-4 && nf2 <= f_nyq) {
+                            g_spec_auto_f = false;
+                            g_spec_f_min = nf1;
+                            g_spec_f_max = nf2;
+                        }
+                    } else {
+                        double span = g_spec_drag_fmax - g_spec_drag_fmin;
+                        double nf1 = g_spec_drag_fmin - dx * span;
+                        double nf2 = nf1 + span;
+                        if (nf1 < 0.0) { nf1 = 0.0; nf2 = span; }
+                        if (nf2 > f_nyq) { nf2 = f_nyq; nf1 = fmax(0.0, f_nyq - span); }
+                        g_spec_auto_f = false;
+                        g_spec_f_min = nf1;
+                        g_spec_f_max = nf2;
+                    }
+                }
+                if (!g_spec_auto_y) {
+                    int ph = g_spec_last_plot_rc.bottom - g_spec_last_plot_rc.top;
+                    if (ph > 10) {
+                        double dy = (double)(y - g_spec_drag_pt.y) / (double)ph;
+                        double yspan = g_spec_drag_ymax - g_spec_drag_ymin;
+                        g_spec_y_min = g_spec_drag_ymin + dy * yspan;
+                        g_spec_y_max = g_spec_drag_ymax + dy * yspan;
+                    }
+                }
+                invalidate_spec_canvas();
+            } else if (g_spec_mode != 1 && y >= SPEC_TOOLBAR_H) {
+                if (!g_spec_hover) {
+                    TRACKMOUSEEVENT tme;
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    tme.dwHoverTime = 0;
+                    TrackMouseEvent(&tme);
+                }
+                g_spec_hover = true;
+                g_spec_hover_pt.x = x;
+                g_spec_hover_pt.y = y - SPEC_TOOLBAR_H;
+                invalidate_spec_canvas();
             }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (g_spec_hover) {
+                g_spec_hover = false;
+                invalidate_spec_canvas();
+            }
+            return 0;
         case WM_LBUTTONUP:
-            if (g_spec_3d_dragging) {
+            if (g_spec_3d_dragging || g_spec_2d_dragging) {
                 g_spec_3d_dragging = false;
+                g_spec_2d_dragging = false;
                 ReleaseCapture();
             }
             return 0;
         case WM_CAPTURECHANGED:
             g_spec_3d_dragging = false;
+            g_spec_2d_dragging = false;
             return 0;
         case WM_ERASEBKGND: {
             HDC hdc = (HDC)wParam;
             RECT cl;
             GetClientRect(hwnd, &cl);
-            ExcludeClipRect(hdc, 0, 38, cl.right, cl.bottom);
+            ExcludeClipRect(hdc, 0, SPEC_TOOLBAR_H, cl.right, cl.bottom);
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         case WM_SIZE:
@@ -2109,7 +3357,7 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT cl;
             GetClientRect(hwnd, &cl);
-            RECT canvas = {0, 38, cl.right, cl.bottom};
+            RECT canvas = {0, SPEC_TOOLBAR_H, cl.right, cl.bottom};
             draw_spectrum_canvas(hdc, &canvas);
             EndPaint(hwnd, &ps);
             return 0;
@@ -2119,7 +3367,13 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             free_heat_palette();
             hSpecWnd = NULL;
             hSpecCmbCh = NULL;
+            hSpecCmbChOut = NULL;
             hSpecBtnReset3D = NULL;
+            hSpecEdtFMin = NULL;
+            hSpecEdtFMax = NULL;
+            hSpecEdtYMin = NULL;
+            hSpecEdtYMax = NULL;
+            g_spec_hover = false;
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2135,6 +3389,7 @@ static void show_spectrum_window(HWND parent) {
     if (!reg) {
         WNDCLASSEXW wc = {0};
         wc.cbSize        = sizeof(wc);
+        wc.style         = CS_DBLCLKS;
         wc.lpfnWndProc   = SpecWndProc;
         wc.hInstance     = GetModuleHandle(NULL);
         wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
@@ -2145,7 +3400,7 @@ static void show_spectrum_window(HWND parent) {
     }
 
     DWORD style = WS_OVERLAPPEDWINDOW;
-    RECT rc = {0, 0, 952, 540};
+    RECT rc = {0, 0, 1076, 600};
     AdjustWindowRect(&rc, style, FALSE);
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
@@ -2481,9 +3736,11 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
         if (j % 2 == 0) {
             double t_ms = (g_x_offset + ((double)j / 10.0) * win_samples) * dt_ms;
             char tlbl[24];
-            if (total_win_ms < 10.0)       snprintf(tlbl, sizeof(tlbl), "%.2fms", t_ms);
-            else if (total_win_ms < 100.0) snprintf(tlbl, sizeof(tlbl), "%.1fms", t_ms);
-            else                           snprintf(tlbl, sizeof(tlbl), "%.0fms", t_ms);
+            if (total_win_ms >= 2000.0)      snprintf(tlbl, sizeof(tlbl), "%.2fs", t_ms * 1e-3);
+            else if (total_win_ms < 0.5)     snprintf(tlbl, sizeof(tlbl), "%.1fus", t_ms * 1e3);
+            else if (total_win_ms < 10.0)    snprintf(tlbl, sizeof(tlbl), "%.2fms", t_ms);
+            else if (total_win_ms < 100.0)   snprintf(tlbl, sizeof(tlbl), "%.1fms", t_ms);
+            else                             snprintf(tlbl, sizeof(tlbl), "%.0fms", t_ms);
             int tx = (j == 10) ? (x - 42) : (j == 0 ? x : x - 18);
             text_out_u8(memDC, tx, padT + plotH + 2, tlbl);
         }
@@ -2938,6 +4195,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_SPECTRUM, 0);
                     if (hSpecWnd) {
                         UpdateWindow(hSpecWnd);
+                        SendMessageW(hSpecCmbFScale, CB_SETCURSEL, 1, 0);
+                        SendMessageW(hSpecWnd, WM_COMMAND, MAKEWPARAM(ID_SPEC_CMB_FSCALE, CBN_SELCHANGE), (LPARAM)hSpecCmbFScale);
+                        UpdateWindow(hSpecWnd);
+                        SendMessageW(hSpecCmbMode, CB_SETCURSEL, 2, 0);
+                        SendMessageW(hSpecWnd, WM_COMMAND, MAKEWPARAM(ID_SPEC_CMB_MODE, CBN_SELCHANGE), (LPARAM)hSpecCmbMode);
+                        UpdateWindow(hSpecWnd);
                         SendMessageW(hSpecCmbMode, CB_SETCURSEL, 1, 0);
                         SendMessageW(hSpecWnd, WM_COMMAND, MAKEWPARAM(ID_SPEC_CMB_MODE, CBN_SELCHANGE), (LPARAM)hSpecCmbMode);
                         UpdateWindow(hSpecWnd);
@@ -3293,7 +4556,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     double amp = 0.0, freq = 0.0, offs = 0.0, noise = 0.0;
                     if (phy < 0 || wave < 0 ||
                         !parse_edit_double(hEdtSimAmp, &amp) ||
-                        !parse_edit_double(hEdtSimFreq, &freq) || freq < 0.0 ||
+                        !parse_freq_edit(hEdtSimFreq, &freq) || freq < 0.0 ||
                         !parse_edit_double(hEdtSimOffs, &offs) ||
                         !parse_edit_double(hEdtSimNoise, &noise) || noise < 0.0) {
                         set_status_msg(tr("[ОШИБКА] Некорректные параметры сигнала имитатора.",
@@ -3357,12 +4620,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 case ID_BTN_ADC_FREQ: {
                     double f_frame = 0.0;
-                    if (!parse_edit_double(hEdtAdcFreq, &f_frame) || f_frame < 0.1 || f_frame > 2000000.0) {
+                    if (!parse_freq_edit(hEdtAdcFreq, &f_frame) || f_frame < 0.1 || f_frame > 2000000.0) {
                         set_status_msg(tr("[ОШИБКА] Частота АЦП должна быть в диапазоне 0.1 .. 2000000 Гц.",
                                           "[ERROR] ADC frame rate must be between 0.1 and 2000000 Hz."));
                         break;
                     }
                     g_adc_freq_target = f_frame;
+                    g_spec_auto_f = true;
+                    reset_spec_averaging();
                     if (g_dev.is_connected) {
                         bool was_running = g_acq_running;
                         if (was_running) stop_acq_worker();
@@ -3441,16 +4706,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                 case ID_BTN_X_SCALE_M:
                 case ID_BTN_X_SCALE_P:
-                    g_x_scale = step_scale_125(g_x_scale, (id == ID_BTN_X_SCALE_P) ? 1 : -1, 0.1, 20.0);
+                    g_x_scale = step_scale_125(g_x_scale, (id == ID_BTN_X_SCALE_P) ? 1 : -1, 0.01, 100.0);
                     sync_scope_inputs();
                     InvalidateRect(hwnd, &g_rcScope, FALSE);
                     break;
 
                 case ID_BTN_X_SCALE_SET: {
                     double v = 0.0;
-                    if (!parse_edit_double(hEdtXScale, &v) || v < 0.1 || v > 20.0) {
-                        set_status_msg(tr("[ОШИБКА] Масштаб X должен быть от 0.1 до 20.0.",
-                                          "[ERROR] X Scale must be between 0.1 and 20.0."));
+                    if (!parse_edit_double(hEdtXScale, &v) || v < 0.01 || v > 100.0) {
+                        set_status_msg(tr("[ОШИБКА] Масштаб X должен быть от 0.01 до 100.0.",
+                                          "[ERROR] X Scale must be between 0.01 and 100.0."));
                         break;
                     }
                     g_x_scale = v;
