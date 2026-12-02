@@ -42,7 +42,7 @@ static void test_lifecycle_and_leaks(void) {
     assert(st.active_handles == 1 && st.open_connections == 1);
     assert(strcmp(dev.dev_info.serial, "E502-SIM-0002") == 0);
 
-    uint32_t ip = (192U << 24) | (168U << 16) | (1U << 8) | 10U;
+    uint32_t ip = (127U << 24) | 1U;
     assert(E502_StandConnectIP(&dev, ip, 500) == X502_ERR_OK);
     E502_SimGetStats(&st);
     assert(st.active_handles == 1 && st.open_connections == 1);
@@ -80,11 +80,18 @@ static void test_bounds_and_error_integrity(void) {
     assert(E502_StandConfigChannel(&dev, 0, 32, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 0) == X502_ERR_INVALID_LCH_PHY_NUMBER);
     assert(E502_StandConfigChannel(&dev, 0, 0, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 129) == X502_ERR_INVALID_LCH_AVG_SIZE);
 
-    /* Границы ЦАП (-5.0..+5.0 В, запрет NaN/Inf) */
-    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, 5.001) == X502_ERR_INVALID_DAC_CHANNEL);
-    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, -5.001) == X502_ERR_INVALID_DAC_CHANNEL);
-    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, NAN) == X502_ERR_INVALID_DAC_CHANNEL);
-    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, INFINITY) == X502_ERR_INVALID_DAC_CHANNEL);
+    /* Границы маски подтяжек E-502 (0x01/0x02 только для L-502 должны отклоняться) */
+    assert(E502_StandSetPullups(&dev, X502_PULLUPS_DI_H) == X502_ERR_INVALID_OP_FOR_IFACE);
+    assert(E502_StandSetPullups(&dev, X502_PULLUPS_DI_L) == X502_ERR_INVALID_OP_FOR_IFACE);
+    assert(E502_StandSetPullups(&dev, 0x40U) == X502_ERR_INVALID_OP_FOR_IFACE);
+    assert(E502_StandSetPullups(&dev, X502_PULLUPS_DI_SYN1 | X502_PULLDOWN_CONV_IN) == X502_ERR_OK);
+
+    /* Границы ЦАП (неверный канал vs напряжение вне -5.0..+5.0 В, запрет NaN/Inf) */
+    assert(E502_StandWriteDac(&dev, 2, 1.0) == X502_ERR_INVALID_DAC_CHANNEL);
+    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, 5.001) == E502_STAND_ERR_DAC_RANGE);
+    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, -5.001) == E502_STAND_ERR_DAC_RANGE);
+    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, NAN) == E502_STAND_ERR_DAC_RANGE);
+    assert(E502_StandWriteDac(&dev, X502_DAC_CH1, INFINITY) == E502_STAND_ERR_DAC_RANGE);
 
     /* Защита от OOB при прямом повреждении dev.lch_count */
     dev.lch_count = 64;
@@ -99,6 +106,7 @@ static void test_bounds_and_error_integrity(void) {
 static void test_synthetic_signals_and_dsp(void) {
     E502_SimReset();
     E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
     assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
     assert(E502_StandSetChannelCount(&dev, 6) == X502_ERR_OK);
 
@@ -148,11 +156,12 @@ static void test_synthetic_signals_and_dsp(void) {
     assert(E502_StandReadAdcFrame(&dev, v, 500) == X502_ERR_OK);
     assert(fabs(v[0] + 4.0) < 0.05);
 
-    /* Проверка аппаратного усреднения (avg=1 vs avg=128) на зашумленном сигнале */
+    /* Проверка аппаратного усреднения (avg=1 vs avg=128) и авто-подстройки f_acq под делитель */
     E502_SimSetPhySignal(6, E502_SIM_WAVE_DC, 0.0, 0.0, 1.5, 0.40);
     assert(E502_StandConfigChannel(&dev, 0, 6, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 1) == X502_ERR_OK);
     assert(E502_StandConfigChannel(&dev, 1, 6, X502_LCH_MODE_COMM, X502_ADC_RANGE_10, 128) == X502_ERR_OK);
     assert(E502_StandApplyConfig(&dev) == X502_ERR_OK);
+    assert(dev.adc_freq_acq <= 2000000.0 / 128.0 + 1.0);
 
     double err_no_avg = 0.0, err_avg128 = 0.0;
     for (int k = 0; k < 50; k++) {
@@ -200,6 +209,11 @@ static void test_adc_frequency_control(void) {
     assert(E502_StandReadAdcFrame(&dev, &v, 500) == X502_ERR_OK);
     assert(fabs(v - 4.0 * sin(3.14159265358979323846 / 4.0)) < 0.05);
 
+    /* Низкая частота кадров (0.5 Гц < 2 МГц / INTERFRAME_DELAY_MAX): ApplyConfig снижает f_acq */
+    assert(E502_StandSetAdcFreq(&dev, 2000000.0, 0.5) == X502_ERR_OK);
+    assert(E502_StandApplyConfig(&dev) == X502_ERR_OK);
+    assert(fabs(dev.adc_freq_frame - 0.5) < 0.05);
+
     E502_StandDisconnect(&dev);
     printf("[PASS] test_adc_frequency_control\n");
 }
@@ -233,6 +247,12 @@ static void test_streaming_pipeline(void) {
     assert(fabs(volts[2] - 4.0) < 0.05);
     assert(fabs(volts[3] - 2.5) < 0.01);
 
+    /* Проверка перехода из активного потока в одиночное чтение (требует StreamsDisable) */
+    double single_frame[2] = {0};
+    assert(E502_StandReadAdcFrame(&dev, single_frame, 100) == X502_ERR_OK);
+    assert(dev.stream_running == false);
+
+    assert(E502_StandStreamStart(&dev) == X502_ERR_OK);
     assert(E502_StandStreamStop(&dev) == X502_ERR_OK);
     assert(dev.stream_running == false);
     E502_StandDisconnect(&dev);

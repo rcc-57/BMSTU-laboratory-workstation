@@ -67,8 +67,45 @@ typedef struct {
 
 static E502_RealDllBridge g_hw = {0};
 
+#ifdef _WIN32
+static CRITICAL_SECTION g_sim_cs;
+static volatile LONG g_sim_cs_state = 0; /* 0=uninit, 1=init, 2=ready */
+
+static void sim_lock(void) {
+    if (InterlockedCompareExchange(&g_sim_cs_state, 2, 2) != 2) {
+        if (InterlockedCompareExchange(&g_sim_cs_state, 1, 0) == 0) {
+            InitializeCriticalSection(&g_sim_cs);
+            InterlockedExchange(&g_sim_cs_state, 2);
+        } else {
+            while (InterlockedCompareExchange(&g_sim_cs_state, 2, 2) != 2) {
+                Sleep(0);
+            }
+        }
+    }
+    EnterCriticalSection(&g_sim_cs);
+}
+
+static void sim_unlock(void) {
+    LeaveCriticalSection(&g_sim_cs);
+}
+
+static HMODULE load_dll_path(const char *path) {
+    if (strchr(path, '\\') != NULL) {
+        return LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    return LoadLibraryA(path);
+}
+#else
+static void sim_lock(void) {}
+static void sim_unlock(void) {}
+#endif
+
 static void probe_real_dlls(void) {
-    if (g_hw.probed) return;
+    sim_lock();
+    if (g_hw.probed) {
+        sim_unlock();
+        return;
+    }
     g_hw.probed = true;
 #ifdef _WIN32
     const char *x502_paths[] = {
@@ -81,9 +118,14 @@ static void probe_real_dlls(void) {
         "C:\\Program Files\\L-Card\\lpcie\\bin\\e502api.dll",
         "C:\\Program Files (x86)\\L-Card\\lpcie\\bin\\e502api.dll"
     };
-    for (int i = 0; i < 3 && !g_hw.hX502; i++) g_hw.hX502 = LoadLibraryA(x502_paths[i]);
-    for (int i = 0; i < 3 && !g_hw.hE502; i++) g_hw.hE502 = LoadLibraryA(e502_paths[i]);
-    if (!g_hw.hX502 || !g_hw.hE502) return;
+    for (int i = 0; i < 3 && !g_hw.hX502; i++) g_hw.hX502 = load_dll_path(x502_paths[i]);
+    for (int i = 0; i < 3 && !g_hw.hE502; i++) g_hw.hE502 = load_dll_path(e502_paths[i]);
+    if (!g_hw.hX502 || !g_hw.hE502) {
+        if (g_hw.hE502) { FreeLibrary(g_hw.hE502); g_hw.hE502 = NULL; }
+        if (g_hw.hX502) { FreeLibrary(g_hw.hX502); g_hw.hX502 = NULL; }
+        sim_unlock();
+        return;
+    }
 
     g_hw.pX502_Create           = (fn_X502_Create)(uintptr_t)GetProcAddress(g_hw.hX502, "X502_Create");
     g_hw.pX502_Free             = (fn_X502_Free)(uintptr_t)GetProcAddress(g_hw.hX502, "X502_Free");
@@ -113,11 +155,18 @@ static void probe_real_dlls(void) {
     if (g_hw.pX502_Create && g_hw.pX502_Free && g_hw.pX502_Close &&
         g_hw.pE502_UsbGetSerialList && g_hw.pE502_OpenUsb && g_hw.pE502_OpenByIpAddr &&
         g_hw.pX502_GetDevInfo && g_hw.pX502_SetMode && g_hw.pX502_SetLChannelCount &&
-        g_hw.pX502_SetLChannel && g_hw.pX502_SetDigInPullup && g_hw.pX502_Configure &&
-        g_hw.pX502_AsyncGetAdcFrame && g_hw.pX502_AsyncOutDac && g_hw.pX502_LedBlink) {
+        g_hw.pX502_SetLChannel && g_hw.pX502_SetDigInPullup && g_hw.pX502_SetAdcFreq &&
+        g_hw.pX502_GetAdcFreq && g_hw.pX502_Configure && g_hw.pX502_AsyncGetAdcFrame &&
+        g_hw.pX502_StreamsEnable && g_hw.pX502_StreamsDisable && g_hw.pX502_StreamsStart &&
+        g_hw.pX502_StreamsStop && g_hw.pX502_Recv && g_hw.pX502_ProcessAdcData &&
+        g_hw.pX502_AsyncOutDac && g_hw.pX502_LedBlink) {
         g_hw.loaded = true;
+    } else {
+        FreeLibrary(g_hw.hE502); g_hw.hE502 = NULL;
+        FreeLibrary(g_hw.hX502); g_hw.hX502 = NULL;
     }
 #endif
+    sim_unlock();
 }
 
 bool E502_SimHasRealDriver(void) {
@@ -163,6 +212,11 @@ struct st_x502 {
     double dac_out[X502_DAC_CH_CNT];
     char serial[X502_SERIAL_SIZE];
 };
+
+bool E502_SimIsHandleReal(t_x502_hnd hnd) {
+    if (hnd == NULL) return false;
+    return (hnd->is_open && hnd->is_real_hw && hnd->real_hnd != NULL);
+}
 
 static E502_SimPhyChannel g_phy_signals[X502_ADC_COMM_CH_CNT];
 static bool g_sim_initialized = false;
@@ -214,6 +268,7 @@ static void ensure_sim_init(void) {
 }
 
 void E502_SimReset(void) {
+    sim_lock();
     g_sim_initialized = false;
     g_sim_time_sec = 0.0;
     g_rng_state = 0x12345678U;
@@ -223,46 +278,63 @@ void E502_SimReset(void) {
     g_last_dac_volts[1] = 0.0;
     memset(&g_stats, 0, sizeof(g_stats));
     ensure_sim_init();
+    sim_unlock();
 }
 
 void E502_SimSetPhySignal(uint32_t phy_ch, E502_SimWaveType type,
                           double amplitude, double freq_hz, double offset, double noise_amp) {
-    ensure_sim_init();
     if (phy_ch >= X502_ADC_COMM_CH_CNT) return;
+    if (!isfinite(amplitude) || !isfinite(freq_hz) || !isfinite(offset) || !isfinite(noise_amp)) return;
+    if (noise_amp < 0.0) noise_amp = 0.0;
+    if (freq_hz < 0.0) freq_hz = 0.0;
+    sim_lock();
+    ensure_sim_init();
     g_phy_signals[phy_ch].type      = type;
     g_phy_signals[phy_ch].amplitude = amplitude;
     g_phy_signals[phy_ch].freq_hz   = freq_hz;
     g_phy_signals[phy_ch].offset    = offset;
     g_phy_signals[phy_ch].noise_amp = noise_amp;
+    sim_unlock();
 }
 
 void E502_SimGetPhySignal(uint32_t phy_ch, E502_SimPhyChannel *out_sig) {
-    ensure_sim_init();
     if (phy_ch >= X502_ADC_COMM_CH_CNT || out_sig == NULL) return;
+    sim_lock();
+    ensure_sim_init();
     *out_sig = g_phy_signals[phy_ch];
+    sim_unlock();
 }
 
 void E502_SimStepTime(double dt_sec) {
+    if (!isfinite(dt_sec)) return;
+    sim_lock();
     ensure_sim_init();
     g_sim_time_sec += dt_sec;
+    sim_unlock();
 }
 
 double E502_SimGetTime(void) {
+    sim_lock();
     ensure_sim_init();
-    return g_sim_time_sec;
+    double t = g_sim_time_sec;
+    sim_unlock();
+    return t;
 }
 
 void E502_SimInjectFault(int32_t open_err, int32_t config_err) {
+    sim_lock();
     ensure_sim_init();
     g_fault_open_err = open_err;
     g_fault_config_err = config_err;
+    sim_unlock();
 }
 
 void E502_SimGetStats(E502_SimStats *out_stats) {
+    if (out_stats == NULL) return;
+    sim_lock();
     ensure_sim_init();
-    if (out_stats != NULL) {
-        *out_stats = g_stats;
-    }
+    *out_stats = g_stats;
+    sim_unlock();
 }
 
 static double eval_phy_channel_sample(uint32_t phy_ch, double t) {
@@ -317,7 +389,6 @@ static double range_limit_volts(uint32_t range) {
 /* ==================== Реализация функций L-Card X502 / E502 API ==================== */
 
 X502_EXPORT(t_x502_hnd) X502_Create(void) {
-    ensure_sim_init();
     probe_real_dlls();
     t_x502_hnd hnd = (t_x502_hnd)calloc(1, sizeof(struct st_x502));
     if (hnd != NULL) {
@@ -327,13 +398,15 @@ X502_EXPORT(t_x502_hnd) X502_Create(void) {
         hnd->f_frame = 1000.0;
         hnd->hw_f_acq = 2000000.0;
         hnd->hw_f_frame = 1000.0;
+        sim_lock();
+        ensure_sim_init();
         g_stats.active_handles++;
+        sim_unlock();
     }
     return hnd;
 }
 
 X502_EXPORT(int32_t) X502_Free(t_x502_hnd hnd) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (hnd->is_open) {
         X502_Close(hnd);
@@ -342,15 +415,17 @@ X502_EXPORT(int32_t) X502_Free(t_x502_hnd hnd) {
         g_hw.pX502_Free(hnd->real_hnd);
         hnd->real_hnd = NULL;
     }
+    sim_lock();
+    ensure_sim_init();
     if (g_stats.active_handles > 0) {
         g_stats.active_handles--;
     }
+    sim_unlock();
     free(hnd);
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) X502_Close(t_x502_hnd hnd) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (hnd->is_open) {
         if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
@@ -360,16 +435,20 @@ X502_EXPORT(int32_t) X502_Close(t_x502_hnd hnd) {
             hnd->is_real_hw = false;
         }
         hnd->is_open = false;
+        hnd->stream_active = false;
+        hnd->enabled_streams = 0;
+        sim_lock();
+        ensure_sim_init();
         if (g_stats.open_connections > 0) {
             g_stats.open_connections--;
         }
+        sim_unlock();
     }
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) E502_UsbGetSerialList(char serials[][X502_SERIAL_SIZE], uint32_t size,
                                            uint32_t flags, uint32_t *devcnt) {
-    ensure_sim_init();
     probe_real_dlls();
 
     uint32_t hw_total = 0;
@@ -397,34 +476,50 @@ X502_EXPORT(int32_t) E502_UsbGetSerialList(char serials[][X502_SERIAL_SIZE], uin
 }
 
 X502_EXPORT(int32_t) E502_OpenUsb(t_x502_hnd hnd, const char *serial) {
-    ensure_sim_init();
     probe_real_dlls();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (hnd->is_open) return X502_ERR_ALREADY_OPENED;
-    if (g_fault_open_err != X502_ERR_OK) return g_fault_open_err;
 
-    bool want_sim = (serial != NULL && (strcmp(serial, "E502-SIM-0001") == 0 ||
-                                        strcmp(serial, "E502-SIM-0002") == 0));
+    sim_lock();
+    ensure_sim_init();
+    int32_t injected_err = g_fault_open_err;
+    sim_unlock();
+    if (injected_err != X502_ERR_OK) return injected_err;
 
-    /* Если выбран реальный серийный номер (не E502-SIM-*) и загружен драйвер L-Card */
-    if (!want_sim && g_hw.loaded && serial != NULL && serial[0] != '\0') {
+    bool has_serial = (serial != NULL && serial[0] != '\0');
+    bool want_sim = (has_serial && (strcmp(serial, "E502-SIM-0001") == 0 ||
+                                    strcmp(serial, "E502-SIM-0002") == 0));
+
+    /* Если выбран реальный серийный номер или автопоиск (NULL/"") и загружен драйвер L-Card */
+    if (!want_sim && g_hw.loaded) {
         t_x502_hnd rh = g_hw.pX502_Create();
         if (rh == NULL) return X502_ERR_MEMORY_ALLOC;
-        int32_t err = g_hw.pE502_OpenUsb(rh, serial);
-        if (err != X502_ERR_OK) {
-            g_hw.pX502_Free(rh);
+        int32_t err = g_hw.pE502_OpenUsb(rh, has_serial ? serial : NULL);
+        if (err == X502_ERR_OK) {
+            hnd->real_hnd = rh;
+            hnd->is_real_hw = true;
+            if (has_serial) {
+                strncpy(hnd->serial, serial, X502_SERIAL_SIZE - 1);
+                hnd->serial[X502_SERIAL_SIZE - 1] = '\0';
+            } else {
+                hnd->serial[0] = '\0';
+            }
+            hnd->is_open = true;
+            sim_lock();
+            g_stats.open_connections++;
+            sim_unlock();
+            return X502_ERR_OK;
+        }
+        g_hw.pX502_Close(rh);
+        g_hw.pX502_Free(rh);
+        /* При явном серийном номере или ошибке доступа возвращаем ошибку;
+           при автопоиске (NULL) и отсутствии физических плат падаем в имитатор */
+        if (has_serial || err != X502_ERR_DEVICE_NOT_FOUND) {
             return err;
         }
-        hnd->real_hnd = rh;
-        hnd->is_real_hw = true;
-        strncpy(hnd->serial, serial, X502_SERIAL_SIZE - 1);
-        hnd->serial[X502_SERIAL_SIZE - 1] = '\0';
-        hnd->is_open = true;
-        g_stats.open_connections++;
-        return X502_ERR_OK;
     }
 
-    if (serial != NULL && serial[0] != '\0') {
+    if (has_serial) {
         if (!want_sim) {
             return X502_ERR_DEVICE_NOT_FOUND;
         }
@@ -435,46 +530,59 @@ X502_EXPORT(int32_t) E502_OpenUsb(t_x502_hnd hnd, const char *serial) {
     hnd->serial[X502_SERIAL_SIZE - 1] = '\0';
     hnd->is_real_hw = false;
     hnd->is_open = true;
+    sim_lock();
     g_stats.open_connections++;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) E502_OpenByIpAddr(t_x502_hnd hnd, uint32_t ip_addr,
                                        uint32_t flags, uint32_t tout) {
-    ensure_sim_init();
     probe_real_dlls();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (hnd->is_open) return X502_ERR_ALREADY_OPENED;
-    if (g_fault_open_err != X502_ERR_OK) return g_fault_open_err;
+
+    sim_lock();
+    ensure_sim_init();
+    int32_t injected_err = g_fault_open_err;
+    sim_unlock();
+    if (injected_err != X502_ERR_OK) return injected_err;
     if (ip_addr == 0) return X502_ERR_HOST_UNREACHABLE;
 
-    if (g_hw.loaded) {
+    /* Адреса 127.x.x.x (loopback) всегда маршрутизируются на имитатор;
+       реальные адреса при загруженном драйвере L-Card возвращают истинную ошибку без молчаливой подмены */
+    bool is_loopback = (((ip_addr >> 24) & 0xFFU) == 127U);
+    if (g_hw.loaded && !is_loopback) {
         t_x502_hnd rh = g_hw.pX502_Create();
-        if (rh != NULL) {
-            int32_t err = g_hw.pE502_OpenByIpAddr(rh, ip_addr, flags, tout);
-            if (err == X502_ERR_OK) {
-                hnd->real_hnd = rh;
-                hnd->is_real_hw = true;
-                snprintf(hnd->serial, X502_SERIAL_SIZE, "E502-IP-%u.%u",
-                         (ip_addr >> 8) & 0xFFU, ip_addr & 0xFFU);
-                hnd->is_open = true;
-                g_stats.open_connections++;
-                return X502_ERR_OK;
-            }
-            g_hw.pX502_Free(rh);
+        if (rh == NULL) return X502_ERR_MEMORY_ALLOC;
+        int32_t err = g_hw.pE502_OpenByIpAddr(rh, ip_addr, flags, tout);
+        if (err == X502_ERR_OK) {
+            hnd->real_hnd = rh;
+            hnd->is_real_hw = true;
+            snprintf(hnd->serial, X502_SERIAL_SIZE, "E502-IP-%u.%u",
+                     (ip_addr >> 8) & 0xFFU, ip_addr & 0xFFU);
+            hnd->is_open = true;
+            sim_lock();
+            g_stats.open_connections++;
+            sim_unlock();
+            return X502_ERR_OK;
         }
+        g_hw.pX502_Close(rh);
+        g_hw.pX502_Free(rh);
+        return err;
     }
 
     snprintf(hnd->serial, X502_SERIAL_SIZE, "E502-ETH-%u.%u",
              (ip_addr >> 8) & 0xFFU, ip_addr & 0xFFU);
     hnd->is_real_hw = false;
     hnd->is_open = true;
+    sim_lock();
     g_stats.open_connections++;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) X502_GetDevInfo(t_x502_hnd hnd, t_x502_info *info) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (info == NULL) return X502_ERR_INVALID_POINTER;
@@ -552,6 +660,11 @@ X502_EXPORT(int32_t) X502_SetDigInPullup(t_x502_hnd hnd, uint32_t pullups) {
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         return g_hw.pX502_SetDigInPullup(hnd->real_hnd, pullups);
     }
+    const uint32_t e502_pullups_mask = X502_PULLUPS_DI_SYN1 | X502_PULLUPS_DI_SYN2 |
+                                       X502_PULLDOWN_CONV_IN | X502_PULLDOWN_START_IN;
+    if ((pullups & ~e502_pullups_mask) != 0) {
+        return X502_ERR_INVALID_OP_FOR_IFACE;
+    }
     hnd->pullups = pullups;
     return X502_ERR_OK;
 }
@@ -560,15 +673,12 @@ X502_EXPORT(int32_t) X502_SetAdcFreq(t_x502_hnd hnd, double *f_acq, double *f_fr
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
-        if (g_hw.pX502_SetAdcFreq != NULL) {
-            int32_t err = g_hw.pX502_SetAdcFreq(hnd->real_hnd, f_acq, f_frame);
-            if (err == X502_ERR_OK) {
-                if (f_acq) hnd->f_acq = *f_acq;
-                if (f_frame) hnd->f_frame = *f_frame;
-            }
-            return err;
+        int32_t err = g_hw.pX502_SetAdcFreq(hnd->real_hnd, f_acq, f_frame);
+        if (err == X502_ERR_OK) {
+            if (f_acq) hnd->f_acq = *f_acq;
+            if (f_frame) hnd->f_frame = *f_frame;
         }
-        return X502_ERR_OK;
+        return err;
     }
 
     const double ref_freq = 2000000.0;
@@ -588,11 +698,12 @@ X502_EXPORT(int32_t) X502_SetAdcFreq(t_x502_hnd hnd, double *f_acq, double *f_fr
 
     uint32_t cnt = (hnd->lch_cnt > 0) ? hnd->lch_cnt : 1U;
     double max_frame = hnd->f_acq / (double)cnt;
+    double min_frame = hnd->f_acq / ((double)cnt + (double)X502_ADC_INTERFRAME_DELAY_MAX);
     if (f_frame != NULL) {
         if (!isfinite(*f_frame) || *f_frame <= 0.0) return X502_ERR_INVALID_ADC_FREQ_DIV;
         double target = *f_frame;
         if (target > max_frame) target = max_frame;
-        if (target < 0.01) target = 0.01;
+        if (target < min_frame) target = min_frame;
         hnd->f_frame = target;
         *f_frame = hnd->f_frame;
     } else {
@@ -605,9 +716,7 @@ X502_EXPORT(int32_t) X502_GetAdcFreq(t_x502_hnd hnd, double *f_acq, double *f_fr
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
-        if (g_hw.pX502_GetAdcFreq != NULL) {
-            return g_hw.pX502_GetAdcFreq(hnd->real_hnd, f_acq, f_frame);
-        }
+        return g_hw.pX502_GetAdcFreq(hnd->real_hnd, f_acq, f_frame);
     }
     if (f_acq) *f_acq = hnd->f_acq;
     if (f_frame) *f_frame = hnd->f_frame;
@@ -615,13 +724,22 @@ X502_EXPORT(int32_t) X502_GetAdcFreq(t_x502_hnd hnd, double *f_acq, double *f_fr
 }
 
 X502_EXPORT(int32_t) X502_Configure(t_x502_hnd hnd, uint32_t flags) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
-    if (g_fault_config_err != X502_ERR_OK) return g_fault_config_err;
+
+    sim_lock();
+    ensure_sim_init();
+    int32_t injected_err = g_fault_config_err;
+    sim_unlock();
+    if (injected_err != X502_ERR_OK) return injected_err;
+
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         int32_t err = g_hw.pX502_Configure(hnd->real_hnd, flags);
-        if (err == X502_ERR_OK) g_stats.configure_calls++;
+        if (err == X502_ERR_OK) {
+            sim_lock();
+            g_stats.configure_calls++;
+            sim_unlock();
+        }
         return err;
     }
 
@@ -631,20 +749,24 @@ X502_EXPORT(int32_t) X502_Configure(t_x502_hnd hnd, uint32_t flags) {
     hnd->hw_f_acq   = hnd->f_acq;
     hnd->hw_f_frame = hnd->f_frame;
     hnd->configured = true;
+    sim_lock();
     g_stats.configure_calls++;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
-static double eval_hw_lch_sample(t_x502_hnd hnd, uint32_t i, double t_base, double sample_dt) {
+static double eval_hw_lch_sample(t_x502_hnd hnd, uint32_t i, uint32_t sample_offset,
+                                 double t_base, double sample_dt, uint32_t *out_used_samples) {
     uint32_t phy   = hnd->hw_ltable[i].phy_ch;
     uint32_t mode  = hnd->hw_ltable[i].mode;
     uint32_t range = hnd->hw_ltable[i].range;
     uint32_t avg   = hnd->hw_ltable[i].avg;
     if (avg == 0) avg = 1;
+    if (out_used_samples != NULL) *out_used_samples = avg;
 
     double acc = 0.0;
     for (uint32_t k = 0; k < avg; k++) {
-        double t_sample = t_base + (double)(i * avg + k) * sample_dt;
+        double t_sample = t_base + (double)(sample_offset + k) * sample_dt;
         double v = 0.0;
         if (mode == X502_LCH_MODE_ZERO) {
             v = 0.0001 * sim_rand_bipolar();
@@ -666,33 +788,51 @@ static double eval_hw_lch_sample(t_x502_hnd hnd, uint32_t i, double t_base, doub
 
 X502_EXPORT(int32_t) X502_AsyncGetAdcFrame(t_x502_hnd hnd, uint32_t flags,
                                            uint32_t tout, double *data) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (data == NULL) return X502_ERR_INVALID_POINTER;
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         int32_t err = g_hw.pX502_AsyncGetAdcFrame(hnd->real_hnd, flags, tout, data);
-        if (err == X502_ERR_OK) g_stats.adc_frames_read++;
+        if (err == X502_ERR_OK) {
+            sim_lock();
+            g_stats.adc_frames_read++;
+            sim_unlock();
+        }
         return err;
+    }
+    if (hnd->stream_active || (hnd->enabled_streams & X502_STREAM_ADC) != 0) {
+        return X502_ERR_STREAM_IS_RUNNING;
     }
     if (!hnd->configured || hnd->hw_lch_cnt == 0) return X502_ERR_INVALID_LTABLE_SIZE;
 
     /* Шаг времени между отсчётами и между кадрами определяется установленной частотой АЦП */
     const double sample_dt = (hnd->hw_f_acq > 0.0) ? (1.0 / hnd->hw_f_acq) : (1.0 / 2000000.0);
     const double frame_dt  = (hnd->hw_f_frame > 0.0) ? (1.0 / hnd->hw_f_frame) : 0.001;
+    sim_lock();
+    ensure_sim_init();
+    uint32_t sample_offset = 0;
     for (uint32_t i = 0; i < hnd->hw_lch_cnt; i++) {
-        data[i] = eval_hw_lch_sample(hnd, i, g_sim_time_sec, sample_dt);
+        uint32_t used = 1;
+        double v = eval_hw_lch_sample(hnd, i, sample_offset, g_sim_time_sec, sample_dt, &used);
+        sample_offset += used;
+        if (flags & X502_PROC_FLAGS_VOLT) {
+            data[i] = v;
+        } else {
+            double limit = range_limit_volts(hnd->hw_ltable[i].range);
+            data[i] = (v / limit) * (double)X502_ADC_SCALE_CODE_MAX;
+        }
     }
 
     g_sim_time_sec += frame_dt; /* Продвигаем модельное время на 1 / f_frame за кадр */
     g_stats.adc_frames_read++;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) X502_StreamsEnable(t_x502_hnd hnd, uint32_t streams) {
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_StreamsEnable) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         return g_hw.pX502_StreamsEnable(hnd->real_hnd, streams);
     }
     hnd->enabled_streams |= streams;
@@ -702,7 +842,7 @@ X502_EXPORT(int32_t) X502_StreamsEnable(t_x502_hnd hnd, uint32_t streams) {
 X502_EXPORT(int32_t) X502_StreamsDisable(t_x502_hnd hnd, uint32_t streams) {
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_StreamsDisable) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         return g_hw.pX502_StreamsDisable(hnd->real_hnd, streams);
     }
     hnd->enabled_streams &= ~streams;
@@ -712,7 +852,7 @@ X502_EXPORT(int32_t) X502_StreamsDisable(t_x502_hnd hnd, uint32_t streams) {
 X502_EXPORT(int32_t) X502_StreamsStart(t_x502_hnd hnd) {
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_StreamsStart) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         int32_t err = g_hw.pX502_StreamsStart(hnd->real_hnd);
         if (err == X502_ERR_OK) hnd->stream_active = true;
         return err;
@@ -725,7 +865,7 @@ X502_EXPORT(int32_t) X502_StreamsStart(t_x502_hnd hnd) {
 X502_EXPORT(int32_t) X502_StreamsStop(t_x502_hnd hnd) {
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_StreamsStop) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         hnd->stream_active = false;
         return g_hw.pX502_StreamsStop(hnd->real_hnd);
     }
@@ -735,11 +875,10 @@ X502_EXPORT(int32_t) X502_StreamsStop(t_x502_hnd hnd) {
 
 X502_EXPORT(int32_t) X502_Recv(t_x502_hnd hnd, uint32_t *buf, uint32_t size, uint32_t tout) {
     (void)tout;
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (buf == NULL && size > 0) return X502_ERR_INVALID_POINTER;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_Recv) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         return g_hw.pX502_Recv(hnd->real_hnd, buf, size, tout);
     }
     if (!hnd->stream_active) return X502_ERR_STREAM_IS_NOT_RUNNING;
@@ -749,18 +888,24 @@ X502_EXPORT(int32_t) X502_Recv(t_x502_hnd hnd, uint32_t *buf, uint32_t size, uin
     const double frame_dt  = (hnd->hw_f_frame > 0.0) ? (1.0 / hnd->hw_f_frame) : 0.001;
     uint32_t frames = size / hnd->hw_lch_cnt;
     uint32_t pos = 0;
+    sim_lock();
+    ensure_sim_init();
     for (uint32_t f = 0; f < frames; f++) {
+        uint32_t sample_offset = 0;
         for (uint32_t i = 0; i < hnd->hw_lch_cnt; i++) {
-            double v = eval_hw_lch_sample(hnd, i, g_sim_time_sec, sample_dt);
+            uint32_t used = 1;
+            double v = eval_hw_lch_sample(hnd, i, sample_offset, g_sim_time_sec, sample_dt, &used);
+            sample_offset += used;
             double limit = range_limit_volts(hnd->hw_ltable[i].range);
-            int32_t q24 = (int32_t)llround((v / limit) * 8000000.0);
-            if (q24 >  8000000) q24 =  8000000;
-            if (q24 < -8000000) q24 = -8000000;
-            buf[pos++] = ((i & 0x1FU) << 24) | ((uint32_t)q24 & 0xFFFFFFU);
+            int32_t q24 = (int32_t)llround((v / limit) * (double)X502_ADC_SCALE_CODE_MAX);
+            if (q24 >  8388607) q24 =  8388607;
+            if (q24 < -8388607) q24 = -8388607;
+            buf[pos++] = ((i & 0xFFU) << 24) | ((uint32_t)q24 & 0xFFFFFFU);
         }
         g_sim_time_sec += frame_dt;
         g_stats.adc_frames_read++;
     }
+    sim_unlock();
     return (int32_t)pos;
 }
 
@@ -769,18 +914,18 @@ X502_EXPORT(int32_t) X502_ProcessAdcData(t_x502_hnd hnd, const uint32_t *src,
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (src == NULL || dest == NULL || size == NULL) return X502_ERR_INVALID_POINTER;
-    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded && g_hw.pX502_ProcessAdcData) {
+    if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         return g_hw.pX502_ProcessAdcData(hnd->real_hnd, src, dest, size, flags);
     }
     uint32_t cnt = *size;
     for (uint32_t k = 0; k < cnt; k++) {
         uint32_t w = src[k];
-        uint32_t lch = (w >> 24) & 0x1FU;
+        uint32_t lch = (w >> 24) & 0xFFU;
         int32_t q24 = (int32_t)(w & 0xFFFFFFU);
-        if (q24 & 0x800000) q24 |= ~0xFFFFFF;
+        if (q24 & 0x800000) q24 -= 0x1000000;
         if (flags & X502_PROC_FLAGS_VOLT) {
             double limit = (lch < hnd->hw_lch_cnt) ? range_limit_volts(hnd->hw_ltable[lch].range) : 10.0;
-            dest[k] = ((double)q24 / 8000000.0) * limit;
+            dest[k] = ((double)q24 / (double)X502_ADC_SCALE_CODE_MAX) * limit;
         } else {
             dest[k] = (double)q24;
         }
@@ -789,7 +934,6 @@ X502_EXPORT(int32_t) X502_ProcessAdcData(t_x502_hnd hnd, const uint32_t *src,
 }
 
 X502_EXPORT(int32_t) X502_AsyncOutDac(t_x502_hnd hnd, uint32_t ch, double data, uint32_t flags) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (ch != X502_DAC_CH1 && ch != X502_DAC_CH2) return X502_ERR_INVALID_DAC_CHANNEL;
@@ -797,28 +941,41 @@ X502_EXPORT(int32_t) X502_AsyncOutDac(t_x502_hnd hnd, uint32_t ch, double data, 
         return g_hw.pX502_AsyncOutDac(hnd->real_hnd, ch, data, flags);
     }
 
-    double clamped = data;
-    if (clamped > X502_DAC_RANGE) clamped = X502_DAC_RANGE;
-    if (clamped < -X502_DAC_RANGE) clamped = -X502_DAC_RANGE;
-    hnd->dac_out[ch] = clamped;
-    g_last_dac_volts[ch] = clamped;
+    double volts = (flags & X502_DAC_FLAGS_VOLT)
+        ? data
+        : ((data / (double)X502_DAC_SCALE_CODE_MAX) * X502_DAC_RANGE);
+    if (!isfinite(volts)) volts = 0.0;
+    if (volts > X502_DAC_RANGE) volts = X502_DAC_RANGE;
+    if (volts < -X502_DAC_RANGE) volts = -X502_DAC_RANGE;
+    hnd->dac_out[ch] = volts;
+    sim_lock();
+    ensure_sim_init();
+    g_last_dac_volts[ch] = volts;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
 X502_EXPORT(int32_t) X502_LedBlink(t_x502_hnd hnd) {
-    ensure_sim_init();
     if (hnd == NULL) return X502_ERR_INVALID_HANDLE;
     if (!hnd->is_open) return X502_ERR_DEVICE_NOT_OPENED;
     if (hnd->is_real_hw && hnd->real_hnd != NULL && g_hw.loaded) {
         int32_t err = g_hw.pX502_LedBlink(hnd->real_hnd);
-        if (err == X502_ERR_OK) g_stats.led_blinks++;
+        if (err == X502_ERR_OK) {
+            sim_lock();
+            g_stats.led_blinks++;
+            sim_unlock();
+        }
         return err;
     }
+    sim_lock();
+    ensure_sim_init();
     g_stats.led_blinks++;
+    sim_unlock();
     return X502_ERR_OK;
 }
 
 X502_EXPORT(const char*) X502_GetErrorString(int32_t err) {
+    probe_real_dlls();
     if (g_hw.loaded && g_hw.pX502_GetErrorString != NULL) {
         const char *s = g_hw.pX502_GetErrorString(err);
         if (s != NULL) return s;
@@ -831,7 +988,8 @@ X502_EXPORT(const char*) X502_GetErrorString(int32_t err) {
         case X502_ERR_DEVICE_NOT_FOUND:          return "Device not found";
         case X502_ERR_DEVICE_ACCESS_DENIED:      return "Device access denied";
         case X502_ERR_INVALID_POINTER:           return "Invalid pointer (NULL)";
-        case X502_ERR_STREAM_IS_RUNNING:         return "Synchronous stream is running";
+        case X502_ERR_STREAM_IS_RUNNING:         return "Synchronous stream is running or enabled";
+        case X502_ERR_STREAM_OVERFLOW:           return "Synchronous stream buffer overflow";
         case X502_ERR_STREAM_IS_NOT_RUNNING:     return "Synchronous stream is not running";
         case X502_ERR_FPGA_REG_WRITE:            return "FPGA register write error";
         case X502_ERR_DEVICE_NOT_OPENED:         return "Device is not opened";
@@ -844,7 +1002,8 @@ X502_EXPORT(const char*) X502_GetErrorString(int32_t err) {
         case X502_ERR_INVALID_LCH_AVG_SIZE:      return "Invalid channel averaging factor (0..128)";
         case X502_ERR_INVALID_ADC_FREQ_DIV:      return "Invalid ADC frequency or divider";
         case X502_ERR_INVALID_MODE:              return "Invalid module operating mode";
-        case X502_ERR_INVALID_DAC_CHANNEL:       return "Invalid DAC channel or voltage range (-5..+5 V)";
+        case X502_ERR_INVALID_DAC_CHANNEL:       return "Invalid DAC channel";
+        case X502_ERR_DAC_NOT_PRESENT:           return "DAC option is not present in module";
         case X502_ERR_HOST_UNREACHABLE:          return "Host unreachable";
         default:                                 return "Unknown X502 error code";
     }

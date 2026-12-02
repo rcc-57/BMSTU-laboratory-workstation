@@ -8,6 +8,7 @@
 
 #define STAND_MAX_CHANNELS 32 /* Ограничение для удобства отображения на стенде (API поддерживает до 256) */
 #define E502_STAND_MAGIC   0x45353032U /* Сигнатура инициализированной структуры ('E502') */
+#define E502_STAND_ERR_DAC_RANGE (-1001) /* Напряжение ЦАП вне допустимого диапазона [-5.0; +5.0] В или NaN/Inf */
 
 /* Структура настроек одного логического канала для контроля состояния */
 typedef struct {
@@ -39,14 +40,15 @@ typedef struct {
  * ============================================================================ */
 
 /**
- * @brief Безопасно инициализирует структуру контекста устройства значениями по умолчанию.
+ * @brief Инициализирует структуру контекста устройства значениями по умолчанию.
  *
- * Если структура уже была инициализирована ранее (init_magic == E502_STAND_MAGIC) и содержит
- * открытый дескриптор (hnd != NULL), функция автоматически вызывает E502_StandDisconnect(dev)
- * для предотвращения утечки ресурсов перед сбросом полей.
- * После вызова: lch_count = 4, все 32 канала настроены в режим X502_LCH_MODE_COMM на диапазон
- * X502_ADC_RANGE_10 (+/-10 В) без усреднения, маска подтяжки pullups_mask = X502_PULLUP_DI_SYN1 (0x04),
- * флаг config_dirty = true.
+ * Предназначена для первичной инициализации неинициализированной (или уже отключённой)
+ * структуры E502_StandDevice. Перед повторной инициализацией уже подключённого устройства
+ * необходимо предварительно вызвать E502_StandDisconnect(dev).
+ * После вызова: lch_count = 1, все 32 слота настроены в режим X502_LCH_MODE_COMM на диапазон
+ * X502_ADC_RANGE_10 (+/-10 В) без усреднения (avg = 0), маска подтяжки pullups_mask = 0x00,
+ * adc_freq_acq = 2000000.0 Гц, adc_freq_frame = 1000.0 Гц, config_dirty = true,
+ * init_magic = E502_STAND_MAGIC.
  *
  * @param[in,out] dev  Указатель на структуру контекста стенда (при NULL вызов безопасно игнорируется).
  */
@@ -157,14 +159,15 @@ int E502_StandConfigChannel(E502_StandDevice *dev, uint32_t lch, uint32_t phy_ch
                             uint32_t mode, uint32_t range, uint32_t avg);
 
 /**
- * @brief Задаёт битовую маску нагрузочных резисторов подтяжки (pull-up / pull-down) цифровых входов.
+ * @brief Задаёт битовую маску нагрузочных резисторов подтяжки (pull-up / pull-down) цифровых входов E-502.
  *
  * Сохраняет маску в dev->pullups_mask и выставляет флаг dev->config_dirty = true.
  *
  * @param[in,out] dev           Указатель на контекст устройства (не NULL).
- * @param[in]     pullups_mask  Битовая маска подтяжки в диапазоне 0x00..0x3F (комбинация флагов t_x502_pullups:
- *                              0x01=DI_H, 0x02=DI_L, 0x04=DI_SYN1, 0x08=DI_SYN2, 0x10=PULLDOWN_CONV_IN, 0x20=PULLDOWN_START_IN).
- * @return X502_ERR_OK (0) при успехе, либо X502_ERR_INVALID_OP_FOR_IFACE при наличии недопустимых битов (> 0x3F).
+ * @param[in]     pullups_mask  Битовая маска подтяжки для E-502 (подмножество 0x3C из t_x502_pullups:
+ *                              0x04=DI_SYN1, 0x08=DI_SYN2, 0x10=PULLDOWN_CONV_IN, 0x20=PULLDOWN_START_IN).
+ *                              Биты 0x01 (DI_H) и 0x02 (DI_L) поддерживаются только на L-502 и отклоняются.
+ * @return X502_ERR_OK (0) при успехе, либо X502_ERR_INVALID_OP_FOR_IFACE при наличии недопустимых битов.
  */
 int E502_StandSetPullups(E502_StandDevice *dev, uint32_t pullups_mask);
 
@@ -263,8 +266,9 @@ int E502_StandStreamRead(E502_StandDevice *dev, uint32_t *raw_buf, double *volts
  * @param[in,out] dev     Указатель на контекст подключённого устройства (не NULL).
  * @param[in]     dac_ch  Номер канала ЦАП: X502_DAC_CH1 (0 — выход ЦАП1) или X502_DAC_CH2 (1 — выход ЦАП2).
  * @param[in]     volts   Конечное выходное напряжение в Вольтах в диапазоне от -5.0 до +5.0 В включительно.
- * @return X502_ERR_OK (0) при успешной выдаче напряжения, X502_ERR_INVALID_DAC_CHANNEL при неверном канале
- *         или выходе напряжения за пределы [-5.0; +5.0] В, либо X502_ERR_DEVICE_NOT_OPENED.
+ * @return X502_ERR_OK (0) при успешной выдаче напряжения, X502_ERR_INVALID_DAC_CHANNEL при неверном канале,
+ *         E502_STAND_ERR_DAC_RANGE при выходе напряжения за пределы [-5.0; +5.0] В (или NaN/Inf),
+ *         либо X502_ERR_DEVICE_NOT_OPENED.
  */
 int E502_StandWriteDac(E502_StandDevice *dev, uint32_t dac_ch, double volts);
 
@@ -279,10 +283,20 @@ int E502_StandWriteDac(E502_StandDevice *dev, uint32_t dac_ch, double volts);
 int E502_StandBlinkLed(E502_StandDevice *dev);
 
 /**
+ * @brief Возвращает человекочитаемое строковое описание произвольного кода ошибки стенда / X502.
+ *
+ * Потокобезопасная альтернатива E502_StandGetErrorStr() при использовании локального кода возврата err.
+ *
+ * @param[in] err  Код ошибки (X502_ERR_* или E502_STAND_ERR_*).
+ * @return Указатель на статическую нуль-терминированную строку с описанием ошибки.
+ */
+const char* E502_StandErrorStr(int32_t err);
+
+/**
  * @brief Возвращает человекочитаемое строковое описание последней ошибки, сохранённой в dev->last_error.
  *
  * @param[in] dev  Указатель на контекст устройства (при передаче NULL возвращает "Invalid device pointer (NULL)").
- * @return Указатель на статическую нуль-терминированную строку с описанием кода ошибки из X502_GetErrorString().
+ * @return Указатель на статическую нуль-терминированную строку с описанием кода ошибки.
  */
 const char* E502_StandGetErrorStr(const E502_StandDevice *dev);
 

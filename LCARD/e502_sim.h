@@ -45,6 +45,7 @@ void E502_SimInjectFault(int32_t open_err, int32_t config_err);
 void E502_SimGetStats(E502_SimStats *out_stats);
 bool E502_SimHasRealDriver(void);
 bool E502_SimIsSerialSimulated(const char *serial);
+bool E502_SimIsHandleReal(t_x502_hnd hnd);
 
 #endif /* E502_SIM_H */
 

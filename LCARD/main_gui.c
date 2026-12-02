@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include "e502_ctrl.h"
 #include "e502_sim.h"
@@ -130,17 +132,23 @@ static bool   g_cs_init = false;
 static HANDLE g_acq_thread = NULL;
 static HANDLE g_acq_stop_event = NULL;
 static volatile LONG g_ui_notify_pending = 0;
+static volatile LONG g_acq_gen = 0;
+static volatile bool g_acq_using_stream = false;
 static volatile int32_t g_acq_last_err = X502_ERR_OK;
 static ULONGLONG g_last_table_tick = 0;
 static ULONGLONG g_last_spec_tick  = 0;
 
 static HDC     g_scope_memdc = NULL;
 static HBITMAP g_scope_membmp = NULL;
+static HBITMAP g_scope_oldbmp = NULL;
 static int     g_scope_bmp_w = 0, g_scope_bmp_h = 0;
 
 static HDC     g_spec_memdc = NULL;
 static HBITMAP g_spec_membmp = NULL;
+static HBITMAP g_spec_oldbmp = NULL;
 static int     g_spec_bmp_w = 0, g_spec_bmp_h = 0;
+
+static HPEN    g_trace_pens[MAX_VISIBLE_TRACES] = {0};
 
 /* Параметры частоты опроса и развертки осциллографа */
 static double g_poll_hz = 20.0;
@@ -159,6 +167,7 @@ static double g_trace_buf[STAND_MAX_CHANNELS][SCOPE_HISTORY_LEN];
 static double g_last_frame[STAND_MAX_CHANNELS];
 static uint32_t g_trace_head = 0;
 static uint32_t g_trace_count = 0;
+static uint64_t g_trace_seq = 0;
 
 /* Дескрипторы элементов управления */
 static HWND hMainWnd = NULL, hHelpWnd = NULL, hHelpList = NULL, hHelpEdit = NULL;
@@ -299,29 +308,35 @@ static void clear_scope_history(void) {
     memset(g_last_frame, 0, sizeof(g_last_frame));
     g_trace_head = 0;
     g_trace_count = 0;
+    g_trace_seq++;
     if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
 }
 
-static HDC ensure_cached_dc(HDC refDC, HDC *pMemDC, HBITMAP *pBmp, int *pW, int *pH, int w, int h) {
-    if (*pMemDC == NULL || *pBmp == NULL || *pW != w || *pH != h) {
-        if (*pBmp) { DeleteObject(*pBmp); *pBmp = NULL; }
-        if (*pMemDC) { DeleteDC(*pMemDC); *pMemDC = NULL; }
-        *pMemDC = CreateCompatibleDC(refDC);
-        *pBmp = CreateCompatibleBitmap(refDC, w, h);
-        if (*pMemDC && *pBmp) {
-            SelectObject(*pMemDC, *pBmp);
-            *pW = w;
-            *pH = h;
-        }
+static void free_cached_dc(HDC *pMemDC, HBITMAP *pBmp, HBITMAP *pOldBmp, int *pW, int *pH) {
+    if (*pMemDC && *pOldBmp) {
+        SelectObject(*pMemDC, *pOldBmp);
+        *pOldBmp = NULL;
     }
-    return *pMemDC;
-}
-
-static void free_cached_dc(HDC *pMemDC, HBITMAP *pBmp, int *pW, int *pH) {
     if (*pBmp) { DeleteObject(*pBmp); *pBmp = NULL; }
     if (*pMemDC) { DeleteDC(*pMemDC); *pMemDC = NULL; }
     *pW = 0;
     *pH = 0;
+}
+
+static HDC ensure_cached_dc(HDC refDC, HDC *pMemDC, HBITMAP *pBmp, HBITMAP *pOldBmp, int *pW, int *pH, int w, int h) {
+    if (*pMemDC == NULL || *pBmp == NULL || *pW != w || *pH != h) {
+        free_cached_dc(pMemDC, pBmp, pOldBmp, pW, pH);
+        *pMemDC = CreateCompatibleDC(refDC);
+        *pBmp = CreateCompatibleBitmap(refDC, w, h);
+        if (*pMemDC && *pBmp) {
+            *pOldBmp = (HBITMAP)SelectObject(*pMemDC, *pBmp);
+            *pW = w;
+            *pH = h;
+        } else {
+            free_cached_dc(pMemDC, pBmp, pOldBmp, pW, pH);
+        }
+    }
+    return *pMemDC;
 }
 
 static void push_trace_frames(const double *frames, uint32_t frame_count, uint32_t lch_cnt) {
@@ -337,11 +352,21 @@ static void push_trace_frames(const double *frames, uint32_t frame_count, uint32
         g_trace_head = (g_trace_head + 1) % SCOPE_HISTORY_LEN;
         if (g_trace_count < SCOPE_HISTORY_LEN) g_trace_count++;
     }
+    g_trace_seq++;
     if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
+}
+
+static void notify_ui_new_frames(HWND hwnd) {
+    if (InterlockedCompareExchange(&g_ui_notify_pending, 1, 0) == 0) {
+        if (!PostMessageW(hwnd, WM_APP_NEW_FRAMES, 0, 0)) {
+            InterlockedExchange(&g_ui_notify_pending, 0);
+        }
+    }
 }
 
 static DWORD WINAPI AcqWorkerThread(LPVOID param) {
     HWND hwnd = (HWND)param;
+    LONG my_gen = InterlockedCompareExchange(&g_acq_gen, 0, 0);
     uint32_t raw_buf[4096];
     double volts_buf[4096];
     double frame_acc[STAND_MAX_CHANNELS];
@@ -353,7 +378,7 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
     EnterCriticalSection(&g_dev_cs);
     if (g_dev.is_connected) {
         lch_cnt = (g_dev.lch_count > 0 && g_dev.lch_count <= STAND_MAX_CHANNELS) ? g_dev.lch_count : 1;
-        bool is_real = !E502_SimIsSerialSimulated(g_dev.dev_info.serial) && E502_SimHasRealDriver();
+        bool is_real = E502_SimIsHandleReal(g_dev.hnd);
         if (is_real) {
             if (E502_StandStreamStart(&g_dev) == X502_ERR_OK) {
                 use_stream = true;
@@ -361,6 +386,7 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
         }
     }
     LeaveCriticalSection(&g_dev_cs);
+    g_acq_using_stream = use_stream;
 
     while (g_acq_running) {
         if (use_stream) {
@@ -379,30 +405,35 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
 
             if (err != X502_ERR_OK) {
                 g_acq_running = false;
-                PostMessageW(hwnd, WM_APP_ACQ_ERROR, (WPARAM)err, 0);
+                PostMessageW(hwnd, WM_APP_ACQ_ERROR, (WPARAM)err, (LPARAM)my_gen);
                 break;
             }
 
             if (got_vals > 0) {
-                double completed_frames[4096];
                 uint32_t completed_cnt = 0;
-                uint32_t max_frames = 4096U / lch_cnt;
+                EnterCriticalSection(&g_trace_cs);
                 for (uint32_t k = 0; k < got_vals; k++) {
                     frame_acc[acc_pos++] = volts_buf[k];
                     if (acc_pos >= lch_cnt) {
-                        if (completed_cnt < max_frames) {
-                            memcpy(&completed_frames[completed_cnt * lch_cnt], frame_acc, lch_cnt * sizeof(double));
-                            completed_cnt++;
+                        for (uint32_t c = 0; c < lch_cnt; c++) {
+                            g_last_frame[c] = frame_acc[c];
+                            g_trace_buf[c][g_trace_head] = frame_acc[c];
                         }
+                        g_trace_head = (g_trace_head + 1) % SCOPE_HISTORY_LEN;
+                        if (g_trace_count < SCOPE_HISTORY_LEN) g_trace_count++;
+                        completed_cnt++;
                         acc_pos = 0;
                     }
                 }
                 if (completed_cnt > 0) {
-                    push_trace_frames(completed_frames, completed_cnt, lch_cnt);
-                    if (InterlockedCompareExchange(&g_ui_notify_pending, 1, 0) == 0) {
-                        PostMessageW(hwnd, WM_APP_NEW_FRAMES, 0, 0);
-                    }
+                    g_trace_seq++;
                 }
+                LeaveCriticalSection(&g_trace_cs);
+
+                if (completed_cnt > 0) {
+                    notify_ui_new_frames(hwnd);
+                }
+                if (WaitForSingleObject(g_acq_stop_event, 0) == WAIT_OBJECT_0) break;
             } else {
                 if (WaitForSingleObject(g_acq_stop_event, 5) == WAIT_OBJECT_0) break;
             }
@@ -419,16 +450,16 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
 
             if (err != X502_ERR_OK) {
                 g_acq_running = false;
-                PostMessageW(hwnd, WM_APP_ACQ_ERROR, (WPARAM)err, 0);
+                PostMessageW(hwnd, WM_APP_ACQ_ERROR, (WPARAM)err, (LPARAM)my_gen);
                 break;
             }
 
             push_trace_frames(frame, 1, cur_lch);
-            if (InterlockedCompareExchange(&g_ui_notify_pending, 1, 0) == 0) {
-                PostMessageW(hwnd, WM_APP_NEW_FRAMES, 0, 0);
-            }
+            notify_ui_new_frames(hwnd);
 
+            EnterCriticalSection(&g_trace_cs);
             double hz = g_poll_hz;
+            LeaveCriticalSection(&g_trace_cs);
             if (hz < 0.2) hz = 0.2;
             if (hz > 100.0) hz = 100.0;
             DWORD wait_ms = (DWORD)lround(1000.0 / hz);
@@ -444,16 +475,18 @@ static DWORD WINAPI AcqWorkerThread(LPVOID param) {
         }
         LeaveCriticalSection(&g_dev_cs);
     }
+    g_acq_using_stream = false;
     return 0;
 }
 
 static void stop_acq_worker(void) {
+    InterlockedIncrement(&g_acq_gen);
     g_acq_running = false;
     if (g_acq_stop_event) {
         SetEvent(g_acq_stop_event);
     }
     if (g_acq_thread) {
-        WaitForSingleObject(g_acq_thread, 2500);
+        WaitForSingleObject(g_acq_thread, INFINITE);
         CloseHandle(g_acq_thread);
         g_acq_thread = NULL;
     }
@@ -461,16 +494,23 @@ static void stop_acq_worker(void) {
         CloseHandle(g_acq_stop_event);
         g_acq_stop_event = NULL;
     }
+    g_acq_using_stream = false;
 }
 
 static void start_acq_worker(HWND hwnd) {
     stop_acq_worker();
+    InterlockedIncrement(&g_acq_gen);
     g_acq_running = true;
     g_acq_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_acq_stop_event) {
+        g_acq_running = false;
+        return;
+    }
     g_acq_thread = CreateThread(NULL, 0, AcqWorkerThread, hwnd, 0, NULL);
     if (!g_acq_thread) {
         g_acq_running = false;
-        if (g_acq_stop_event) { CloseHandle(g_acq_stop_event); g_acq_stop_event = NULL; }
+        CloseHandle(g_acq_stop_event);
+        g_acq_stop_event = NULL;
     }
 }
 
@@ -589,14 +629,58 @@ static void sync_scope_inputs(void) {
     }
 }
 
+static double get_effective_sample_rate(void) {
+    double f_frame = (g_dev.adc_freq_frame > 0.0) ? g_dev.adc_freq_frame : g_adc_freq_target;
+    if (f_frame <= 0.0) f_frame = 1000.0;
+    /* На реальной плате без синхронного потока (fallback в AsyncGetAdcFrame) реальный шаг кадров равен g_poll_hz */
+    if (g_dev.is_connected && E502_SimIsHandleReal(g_dev.hnd) && g_acq_running && !g_acq_using_stream) {
+        return (g_poll_hz > 0.0) ? g_poll_hz : 20.0;
+    }
+    return f_frame;
+}
+
 static bool parse_edit_double(HWND hw, double *out) {
+    if (!hw || !out) return false;
     char buf[64] = {0};
     GetWindowTextA(hw, buf, sizeof(buf));
+    const char *p = buf;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '\0') return false;
+    errno = 0;
     char *end = NULL;
-    double v = strtod(buf, &end);
-    if (end == buf || !isfinite(v)) return false;
+    double v = strtod(p, &end);
+    if (errno != 0 || end == p || !isfinite(v)) return false;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return false;
     *out = v;
     return true;
+}
+
+static bool parse_edit_u32(HWND hw, int base, uint32_t *out) {
+    if (!hw || !out) return false;
+    char buf[64] = {0};
+    GetWindowTextA(hw, buf, sizeof(buf));
+    const char *p = buf;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '\0' || *p == '-' || *p == '+') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(p, &end, base);
+    if (errno != 0 || end == p || val > UINT32_MAX) return false;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return false;
+    *out = (uint32_t)val;
+    return true;
+}
+
+static bool parse_ipv4_host(const char *s, uint32_t *out_ip) {
+    if (!s || !out_ip) return false;
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    char extra = '\0';
+    if (sscanf(s, " %u.%u.%u.%u %c", &a, &b, &c, &d, &extra) != 4) return false;
+    if (a > 255U || b > 255U || c > 255U || d > 255U) return false;
+    *out_ip = ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | (uint32_t)d;
+    return (*out_ip != 0U);
 }
 
 /* ==================== СТРУКТУРИРОВАННАЯ БАЗА СПРАВОЧНИКА (ТОЛЬКО РУССКИЙ ЯЗЫК) ==================== */
@@ -1373,7 +1457,8 @@ static void build_window_lut(int type, int m, double *w_out, double *w_sum_out) 
     for (int k = 0; k < m; k++) {
         double w = 1.0;
         if (m > 1) {
-            double x = (2.0 * M_PI * (double)k) / (double)(m - 1);
+            /* Периодическое (DFT-even) окно предпочтительно для спектрального анализа БПФ */
+            double x = (2.0 * M_PI * (double)k) / (double)m;
             switch (type) {
                 case 0:  w = 0.5 * (1.0 - cos(x)); break;                      /* Hann */
                 case 1:  w = 0.54 - 0.46 * cos(x); break;                      /* Hamming */
@@ -1498,6 +1583,7 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
 
     HPEN gridPen = CreatePen(PS_DOT, 1, RGB(40, 49, 62));
     HPEN axisPen = CreatePen(PS_SOLID, 1, RGB(82, 96, 115));
+    HPEN oldPen  = (HPEN)SelectObject(memDC, gridPen);
     SetBkMode(memDC, TRANSPARENT);
     SelectObject(memDC, hFontMono);
     SetTextColor(memDC, RGB(148, 163, 184));
@@ -1532,45 +1618,35 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
         }
     }
 
-    /* Отрисовка кривой спектра (один SelectObject + Polyline) */
+    /* Отрисовка кривой спектра и точной полигональной заливки без ступенчатых выступов */
     int savedDC = SaveDC(memDC);
     IntersectClipRect(memDC, padL, padT, padL + plotW + 1, padT + plotH + 1);
 
     COLORREF col = g_trace_colors[ch % MAX_VISIBLE_TRACES];
     HPEN specPen = CreatePen(PS_SOLID, 2, col);
-    HPEN fillPen = CreatePen(PS_SOLID, 1, RGB(GetRValue(col) / 3, GetGValue(col) / 3, GetBValue(col) / 3));
+    HBRUSH fillBr = CreateSolidBrush(RGB(GetRValue(col) / 4, GetGValue(col) / 4, GetBValue(col) / 4));
 
     int base_y = padT + plotH;
-    SelectObject(memDC, fillPen);
-    for (int px = 0; px <= plotW; px++) {
-        int b_lo = (int)floor(((double)px - 0.5) / (double)plotW * (double)half);
-        int b_hi = (int)ceil(((double)px + 0.5) / (double)plotW * (double)half);
-        if (b_lo < 0) b_lo = 0;
-        if (b_hi > half) b_hi = half;
-        double val_v = mag[b_lo];
-        for (int b = b_lo + 1; b <= b_hi; b++) {
-            if (mag[b] > val_v) val_v = mag[b];
-        }
-        double val = g_spec_scale_db ? (20.0 * log10(fmax(val_v, 1e-6))) : val_v;
-        double norm_y = (val - y_min) / (y_max - y_min);
-        if (norm_y < 0.0) norm_y = 0.0;
-        if (norm_y > 1.0) norm_y = 1.0;
-        int y = padT + (int)lround((1.0 - norm_y) * (double)plotH);
-        MoveToEx(memDC, padL + px, base_y, NULL);
-        LineTo(memDC, padL + px, y);
-    }
-
-    POINT curve_pts[SPEC_MAX_FFT / 2 + 1];
+    POINT poly_pts[SPEC_MAX_FFT / 2 + 3];
     for (int i = 0; i <= half; i++) {
         double val = g_spec_scale_db ? (20.0 * log10(fmax(mag[i], 1e-6))) : mag[i];
         double norm_y = (val - y_min) / (y_max - y_min);
         if (norm_y < 0.0) norm_y = 0.0;
         if (norm_y > 1.0) norm_y = 1.0;
-        curve_pts[i].x = padL + (int)lround(((double)i / (double)half) * (double)plotW);
-        curve_pts[i].y = padT + (int)lround((1.0 - norm_y) * (double)plotH);
+        poly_pts[i].x = padL + (int)lround(((double)i / (double)half) * (double)plotW);
+        poly_pts[i].y = padT + (int)lround((1.0 - norm_y) * (double)plotH);
     }
+    poly_pts[half + 1].x = padL + plotW;
+    poly_pts[half + 1].y = base_y;
+    poly_pts[half + 2].x = padL;
+    poly_pts[half + 2].y = base_y;
+
+    SelectObject(memDC, GetStockObject(NULL_PEN));
+    SelectObject(memDC, fillBr);
+    Polygon(memDC, poly_pts, half + 3);
+
     SelectObject(memDC, specPen);
-    Polyline(memDC, curve_pts, half + 1);
+    Polyline(memDC, poly_pts, half + 1);
 
     /* Маркер пиковой частоты (с параболической интерполяцией) */
     double peak_freq = ((double)peak_bin * f_frame) / (double)n_fft;
@@ -1597,8 +1673,9 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
     DeleteObject(pkBr);
 
     RestoreDC(memDC, savedDC);
+    SelectObject(memDC, oldPen);
     DeleteObject(specPen);
-    DeleteObject(fillPen);
+    DeleteObject(fillBr);
     DeleteObject(gridPen);
     DeleteObject(axisPen);
 
@@ -1614,22 +1691,23 @@ static void draw_spectrum_2d(HDC memDC, int w, int h, uint32_t ch, double f_fram
 
 static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_frame,
                                 const double *snap, uint32_t snap_cnt,
-                                uint32_t snap_head) {
+                                uint64_t snap_seq) {
     init_heat_palette();
 
     int n_fft = get_spec_fft_size();
     int half = n_fft / 2;
     double f_nyq = f_frame * 0.5;
 
-    /* Кэш 3D STFT-сетки: не пересчитывает БПФ при вращении мышью и неизменных данных */
+    /* Кэш 3D STFT-сетки по монотонному счетчику версий буфера (без коллизий по head) */
     static double   s_grid_val[SPEC_3D_SLICES][SPEC_3D_FBINS];
     static double   s_max_val = 0.0, s_peak_freq = 0.0, s_peak_amp = 0.0;
-    static uint32_t s_c_head = (uint32_t)-1, s_c_cnt = 0, s_c_ch = (uint32_t)-1;
+    static uint64_t s_c_seq = (uint64_t)-1;
+    static uint32_t s_c_ch = (uint32_t)-1;
     static int      s_c_nfft = -1, s_c_win = -1;
     static bool     s_c_dc = false;
     static double   s_c_fframe = -1.0;
 
-    if (s_c_head != snap_head || s_c_cnt != snap_cnt || s_c_ch != ch ||
+    if (s_c_seq != snap_seq || s_c_ch != ch ||
         s_c_nfft != n_fft || s_c_win != g_spec_win_type || s_c_dc != g_spec_remove_dc ||
         fabs(s_c_fframe - f_frame) > 1e-6) {
         double win_lut[SPEC_MAX_FFT];
@@ -1660,8 +1738,9 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
             compute_spectrum_slice_buf(snap, start_k, slice_cnt, n_fft, win_lut, w_sum, g_spec_remove_dc, mag);
 
             for (int f = 0; f < SPEC_3D_FBINS; f++) {
-                int b0 = (f * half) / SPEC_3D_FBINS;
-                int b1 = ((f + 1) * half) / SPEC_3D_FBINS;
+                int b0 = (f * (half + 1)) / SPEC_3D_FBINS;
+                int b1 = ((f + 1) * (half + 1)) / SPEC_3D_FBINS;
+                if (b0 > half) b0 = half;
                 if (b1 <= b0) b1 = b0 + 1;
                 if (b1 > half + 1) b1 = half + 1;
                 double v_max = 0.0;
@@ -1676,8 +1755,7 @@ static void draw_spectrogram_3d(HDC memDC, int w, int h, uint32_t ch, double f_f
                 if (v_max > s_max_val) s_max_val = v_max;
             }
         }
-        s_c_head = snap_head;
-        s_c_cnt = snap_cnt;
+        s_c_seq = snap_seq;
         s_c_ch = ch;
         s_c_nfft = n_fft;
         s_c_win = g_spec_win_type;
@@ -1824,8 +1902,9 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
     int h = rc->bottom - rc->top;
     if (w <= 20 || h <= 20) return;
 
-    HDC memDC = ensure_cached_dc(hdc, &g_spec_memdc, &g_spec_membmp, &g_spec_bmp_w, &g_spec_bmp_h, w, h);
+    HDC memDC = ensure_cached_dc(hdc, &g_spec_memdc, &g_spec_membmp, &g_spec_oldbmp, &g_spec_bmp_w, &g_spec_bmp_h, w, h);
     if (!memDC) return;
+    int outerSavedDC = SaveDC(memDC);
 
     RECT localRc = {0, 0, w, h};
     HBRUSH bgBrush = CreateSolidBrush(RGB(14, 18, 24));
@@ -1837,10 +1916,10 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
 
     static double snap[SCOPE_HISTORY_LEN];
     uint32_t snap_cnt = 0;
-    uint32_t snap_head = 0;
+    uint64_t snap_seq = 0;
     if (g_cs_init) EnterCriticalSection(&g_trace_cs);
     snap_cnt = g_trace_count;
-    snap_head = g_trace_head;
+    snap_seq = g_trace_seq;
     for (uint32_t k = 0; k < snap_cnt; k++) {
         uint32_t idx = (g_trace_head + SCOPE_HISTORY_LEN - snap_cnt + k) % SCOPE_HISTORY_LEN;
         snap[k] = g_trace_buf[ch][idx];
@@ -1858,16 +1937,16 @@ static void draw_spectrum_canvas(HDC hdc, const RECT *rc) {
                  "Need at least 8 ADC samples for FFT. Press 'Start Polling' or 'Single Frame'.");
         text_out_u8(memDC, 24, h / 2 - 10, msg);
     } else {
-        double f_frame = (g_dev.adc_freq_frame > 0.0) ? g_dev.adc_freq_frame : g_adc_freq_target;
-        if (f_frame <= 0.0) f_frame = 1000.0;
+        double f_frame = get_effective_sample_rate();
 
         if (g_spec_mode == 1) {
-            draw_spectrogram_3d(memDC, w, h, ch, f_frame, snap, snap_cnt, snap_head);
+            draw_spectrogram_3d(memDC, w, h, ch, f_frame, snap, snap_cnt, snap_seq);
         } else {
             draw_spectrum_2d(memDC, w, h, ch, f_frame, snap, snap_cnt);
         }
     }
 
+    RestoreDC(memDC, outerSavedDC);
     BitBlt(hdc, rc->left, rc->top, w, h, memDC, 0, 0, SRCCOPY);
 }
 
@@ -2036,7 +2115,7 @@ static LRESULT CALLBACK SpecWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         case WM_DESTROY:
-            free_cached_dc(&g_spec_memdc, &g_spec_membmp, &g_spec_bmp_w, &g_spec_bmp_h);
+            free_cached_dc(&g_spec_memdc, &g_spec_membmp, &g_spec_oldbmp, &g_spec_bmp_w, &g_spec_bmp_h);
             free_heat_palette();
             hSpecWnd = NULL;
             hSpecCmbCh = NULL;
@@ -2107,11 +2186,11 @@ static void update_ui_state_ex(HWND hwnd, bool force_table) {
             set_text_u8(hLblStatus, buf);
         }
 
-        bool is_sim = E502_SimIsSerialSimulated(g_dev.dev_info.serial);
+        bool is_real = E502_SimIsHandleReal(g_dev.hnd);
         snprintf(buf, sizeof(buf),
                  tr("Тип: %s | S/N: %.15s | ПЛИС: v%u.%u",
                     "Mode: %s | S/N: %.15s | FPGA: v%u.%u"),
-                 is_sim ? tr("ИМИТАТОР", "SIMULATOR") : tr("РЕАЛЬНЫЙ E502", "REAL E502"),
+                 is_real ? tr("РЕАЛЬНЫЙ E502", "REAL E502") : tr("ИМИТАТОР", "SIMULATOR"),
                  g_dev.dev_info.serial,
                  (g_dev.dev_info.fpga_ver >> 8) & 0xFF, g_dev.dev_info.fpga_ver & 0xFF);
         if (strcmp(buf, s_last_info) != 0) {
@@ -2166,6 +2245,8 @@ static void update_ui_state_ex(HWND hwnd, bool force_table) {
         }
         if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
 
+        int prev_top = (int)SendMessageW(hListChannels, LB_GETTOPINDEX, 0, 0);
+        int prev_sel = (int)SendMessageW(hListChannels, LB_GETCURSEL, 0, 0);
         SendMessageW(hListChannels, WM_SETREDRAW, FALSE, 0);
         SendMessageW(hListChannels, LB_RESETCONTENT, 0, 0);
         lb_add_u8(hListChannels,
@@ -2184,6 +2265,13 @@ static void update_ui_state_ex(HWND hwnd, bool force_table) {
                      g_dev.lch_cfg[c].avg,
                      vlast_arr[c], vmin_arr[c], vmax_arr[c], vrms_arr[c]);
             lb_add_u8(hListChannels, row);
+        }
+        int total_rows = (int)ch_limit + 2;
+        if (prev_sel >= 0 && prev_sel < total_rows) {
+            SendMessageW(hListChannels, LB_SETCURSEL, (WPARAM)prev_sel, 0);
+        }
+        if (prev_top > 0 && prev_top < total_rows) {
+            SendMessageW(hListChannels, LB_SETTOPINDEX, (WPARAM)prev_top, 0);
         }
         SendMessageW(hListChannels, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(hListChannels, NULL, FALSE);
@@ -2235,7 +2323,7 @@ static void apply_language(HWND hwnd) {
     SendMessageW(hCmbMode, CB_SETCURSEL, (WPARAM)cur_mode, 0);
 
     set_text_u8(hBtnChSet, tr("Применить настройки к каналу LCH", "Set Channel Config"));
-    set_text_u8(hLblPullup, tr("Подтяжка Hex (0..3F):", "Pull-up Hex (0..3F):"));
+    set_text_u8(hLblPullup, tr("Подтяжка Hex (00..3C):", "Pull-up Hex (00..3C):"));
     set_text_u8(hBtnPullup, tr("Задать маску", "Set Pull-ups"));
     set_text_u8(hBtnApply, tr("Записать конфигурацию в ПЛИС (Apply)", "Apply Configuration to FPGA"));
 
@@ -2302,6 +2390,10 @@ static void acquire_single_frame(HWND hwnd) {
         set_status_msg(tr("[ОШИБКА] Модуль не подключен.", "[ERROR] Device is not opened."));
         return;
     }
+    if (g_acq_running) {
+        stop_acq_worker();
+        update_acq_btn_text();
+    }
     double frame[STAND_MAX_CHANNELS] = {0};
     uint32_t ch_cnt = 1;
     if (g_cs_init) EnterCriticalSection(&g_dev_cs);
@@ -2310,10 +2402,8 @@ static void acquire_single_frame(HWND hwnd) {
     if (g_cs_init) LeaveCriticalSection(&g_dev_cs);
 
     if (err != X502_ERR_OK) {
-        stop_acq_worker();
-        update_acq_btn_text();
         set_status_msg(tr("[ОШИБКА] Сбой чтения АЦП: %s (код %d)", "[ERROR] ADC Read failed: %s (code %d)"),
-                       E502_StandGetErrorStr(&g_dev), err);
+                       E502_StandErrorStr(err), err);
         return;
     }
     push_trace_frames(frame, 1, ch_cnt);
@@ -2327,8 +2417,9 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
 
     clamp_scope_params();
 
-    HDC memDC = ensure_cached_dc(hdc, &g_scope_memdc, &g_scope_membmp, &g_scope_bmp_w, &g_scope_bmp_h, w, h);
+    HDC memDC = ensure_cached_dc(hdc, &g_scope_memdc, &g_scope_membmp, &g_scope_oldbmp, &g_scope_bmp_w, &g_scope_bmp_h, w, h);
     if (!memDC) return;
+    int outerSavedDC = SaveDC(memDC);
 
     RECT localRc = {0, 0, w, h};
     HBRUSH bgBrush = CreateSolidBrush(RGB(18, 22, 28));
@@ -2345,6 +2436,7 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
     int plotH = h - padT - padB;
     if (plotW <= 10 || plotH <= 10) {
         SelectObject(memDC, oldPen);
+        RestoreDC(memDC, outerSavedDC);
         DeleteObject(borderPen);
         BitBlt(hdc, rc->left, rc->top, w, h, memDC, 0, 0, SRCCOPY);
         return;
@@ -2356,8 +2448,7 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
     double v_span = 2.0 * half_span;
     double v_div = half_span / 4.0;
 
-    double f_frame = (g_dev.adc_freq_frame > 0.0) ? g_dev.adc_freq_frame : g_adc_freq_target;
-    if (f_frame <= 0.0) f_frame = 1000.0;
+    double f_frame = get_effective_sample_rate();
     double win_samples = SCOPE_DEFAULT_WINDOW / g_x_scale;
     double dt_ms = 1000.0 / f_frame;
     double total_win_ms = win_samples * dt_ms;
@@ -2466,8 +2557,13 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
             if (step < 1) step = 1;
 
             for (uint32_t c = 0; c < ch_draw; c++) {
-                HPEN tracePen = CreatePen(PS_SOLID, 2, g_trace_colors[c]);
-                SelectObject(memDC, tracePen);
+                HPEN tracePen = g_trace_pens[c];
+                HPEN createdPen = NULL;
+                if (!tracePen) {
+                    createdPen = CreatePen(PS_SOLID, 2, g_trace_colors[c]);
+                    tracePen = createdPen;
+                }
+                HPEN prevTracePen = (HPEN)SelectObject(memDC, tracePen);
 
                 int n_pts = 0;
                 if (step == 1) {
@@ -2517,7 +2613,8 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
                 if (n_pts >= 2) {
                     Polyline(memDC, pts, n_pts);
                 }
-                DeleteObject(tracePen);
+                SelectObject(memDC, prevTracePen);
+                if (createdPen) DeleteObject(createdPen);
             }
         }
     }
@@ -2542,6 +2639,7 @@ static void draw_oscilloscope(HDC hdc, const RECT *rc) {
     }
 
     SelectObject(memDC, oldPen);
+    RestoreDC(memDC, outerSavedDC);
     DeleteObject(borderPen);
     DeleteObject(gridPen);
     DeleteObject(zeroPen);
@@ -2629,6 +2727,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             hFontMono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                     FIXED_PITCH | FF_MODERN, L"Consolas");
+            for (int i = 0; i < MAX_VISIBLE_TRACES; i++) {
+                g_trace_pens[i] = CreatePen(PS_SOLID, 2, g_trace_colors[i]);
+            }
 
             /* Верхняя панель: выбор языка и открытие документации */
             hLblLang = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 350, 14, 90, 20, 0, hFontBold);
@@ -2689,7 +2790,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             hBtnChSet  = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 20, 266, 310, 24, ID_BTN_CH_SET, hFontUI);
             hLblPullup = create_ctrl(hwnd, L"STATIC", "", SS_LEFT, 20, 300, 125, 18, 0, hFontUI);
-            hEdtPullup = create_ctrl(hwnd, L"EDIT", "04", WS_BORDER, 148, 297, 48, 22, ID_EDT_PULLUP, hFontUI);
+            hEdtPullup = create_ctrl(hwnd, L"EDIT", "00", WS_BORDER, 148, 297, 48, 22, ID_EDT_PULLUP, hFontUI);
             hBtnPullup = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 205, 296, 125, 24, ID_BTN_PULLUP, hFontUI);
             hBtnApply  = create_ctrl(hwnd, L"BUTTON", "", BS_PUSHBUTTON, 20, 332, 310, 28, ID_BTN_APPLY, hFontBold);
 
@@ -2918,16 +3019,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     EnterCriticalSection(&g_dev_cs);
                     int err = E502_StandConnectUSB(&g_dev, serial);
                     if (err == X502_ERR_OK) {
-                        E502_StandSetChannelCount(&g_dev, 6);
-                        E502_StandSetAdcFreq(&g_dev, 2000000.0, g_adc_freq_target);
-                        E502_StandApplyConfig(&g_dev);
+                        err = E502_StandSetChannelCount(&g_dev, 6);
                     }
+                    if (err == X502_ERR_OK) {
+                        err = E502_StandSetAdcFreq(&g_dev, 2000000.0, g_adc_freq_target);
+                    }
+                    if (err == X502_ERR_OK) {
+                        err = E502_StandApplyConfig(&g_dev);
+                    }
+                    bool connected_real = g_dev.is_connected && E502_SimIsHandleReal(g_dev.hnd);
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
                         SetWindowTextA(hEdtChCnt, "6");
+                        SetWindowTextA(hEdtPullup, "00");
+                        SendMessageW(hCmbLch, CB_SETCURSEL, 0, 0);
+                        load_lch_fields(0);
                         sync_scope_inputs();
                         sync_spec_channels();
-                        if (!E502_SimHasRealDriver()) {
+                        if (!connected_real && !E502_SimHasRealDriver()) {
                             set_status_msg(tr("[OK] Подключено к имитатору %s. Драйвер для реальной платы: %s",
                                               "[OK] Connected to simulator %s. Real board driver: %s"),
                                            g_dev.dev_info.serial, LCARD_DRIVER_URL);
@@ -2939,7 +3048,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else {
                         set_status_msg(tr("[ОШИБКА] Сбой подключения USB: %s (драйвер: %s)",
                                           "[ERROR] Connect USB failed: %s (driver: %s)"),
-                                       E502_StandGetErrorStr(&g_dev), LCARD_DRIVER_URL);
+                                       E502_StandErrorStr(err), LCARD_DRIVER_URL);
                         prompt_driver_download(hwnd);
                     }
                     update_ui_state(hwnd);
@@ -2950,26 +3059,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     stop_acq_worker();
                     update_acq_btn_text();
                     clear_scope_history();
+                    char field_txt[X502_SERIAL_SIZE] = {0};
+                    GetWindowTextA(hCmbSerial, field_txt, sizeof(field_txt));
                     uint32_t ip = (192U << 24) | (168U << 16) | (1U << 8) | 100U;
+                    parse_ipv4_host(field_txt, &ip);
                     EnterCriticalSection(&g_dev_cs);
                     int err = E502_StandConnectIP(&g_dev, ip, 1000);
                     if (err == X502_ERR_OK) {
-                        E502_StandSetChannelCount(&g_dev, 6);
-                        E502_StandSetAdcFreq(&g_dev, 2000000.0, g_adc_freq_target);
-                        E502_StandApplyConfig(&g_dev);
+                        err = E502_StandSetChannelCount(&g_dev, 6);
+                    }
+                    if (err == X502_ERR_OK) {
+                        err = E502_StandSetAdcFreq(&g_dev, 2000000.0, g_adc_freq_target);
+                    }
+                    if (err == X502_ERR_OK) {
+                        err = E502_StandApplyConfig(&g_dev);
                     }
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
                         SetWindowTextA(hEdtChCnt, "6");
+                        SetWindowTextA(hEdtPullup, "00");
+                        SendMessageW(hCmbLch, CB_SETCURSEL, 0, 0);
+                        load_lch_fields(0);
                         sync_scope_inputs();
                         sync_spec_channels();
-                        set_status_msg(tr("[OK] Подключено по Ethernet (192.168.1.100) к %s.",
-                                          "[OK] Connected via Ethernet (192.168.1.100) to %s."),
+                        set_status_msg(tr("[OK] Подключено по Ethernet (%u.%u.%u.%u) к %s.",
+                                          "[OK] Connected via Ethernet (%u.%u.%u.%u) to %s."),
+                                       (ip >> 24) & 0xFFU, (ip >> 16) & 0xFFU,
+                                       (ip >> 8) & 0xFFU, ip & 0xFFU,
                                        g_dev.dev_info.serial);
                     } else {
                         set_status_msg(tr("[ОШИБКА] Сбой подключения IP: %s",
                                           "[ERROR] Connect IP failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
                     }
                     update_ui_state(hwnd);
                     break;
@@ -2997,30 +3118,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else {
                         set_status_msg(tr("[ОШИБКА] Сбой команды LED1: %s",
                                           "[ERROR] LED blink failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
                     }
                     break;
                 }
 
                 case ID_BTN_CH_CNT: {
+                    uint32_t cnt = 0;
+                    if (!parse_edit_u32(hEdtChCnt, 10, &cnt)) {
+                        set_status_msg(tr("[ОШИБКА] Введите целое число каналов (1..%d).",
+                                          "[ERROR] Enter a valid channel count (1..%d)."),
+                                       STAND_MAX_CHANNELS);
+                        break;
+                    }
                     bool was_running = g_acq_running;
-                    if (was_running) stop_acq_worker();
-                    char buf[32] = {0};
-                    GetWindowTextA(hEdtChCnt, buf, sizeof(buf));
-                    uint32_t cnt = (uint32_t)strtoul(buf, NULL, 10);
+                    if (was_running) {
+                        stop_acq_worker();
+                        update_acq_btn_text();
+                    }
                     EnterCriticalSection(&g_dev_cs);
                     int err = E502_StandSetChannelCount(&g_dev, cnt);
+                    if (err == X502_ERR_OK && was_running) {
+                        err = E502_StandApplyConfig(&g_dev);
+                    }
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
+                        clear_scope_history();
                         sync_spec_channels();
-                        set_status_msg(tr("[OK] Число каналов установлено: %u (нажмите Apply для записи в ПЛИС).",
-                                          "[OK] Logical channel count set to %u (unapplied)."), cnt);
+                        if (was_running) {
+                            set_status_msg(tr("[OK] Число каналов установлено: %u и записано в ПЛИС.",
+                                              "[OK] Logical channel count set to %u and committed to FPGA."), cnt);
+                        } else {
+                            set_status_msg(tr("[OK] Число каналов установлено: %u (нажмите Apply для записи в ПЛИС).",
+                                              "[OK] Logical channel count set to %u (unapplied)."), cnt);
+                        }
                     } else {
                         set_status_msg(tr("[ОШИБКА] Неверное число каналов: %s",
                                           "[ERROR] Set channel count failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
                     }
-                    if (was_running && g_dev.is_connected) start_acq_worker(hwnd);
+                    if (was_running && g_dev.is_connected) {
+                        start_acq_worker(hwnd);
+                        update_acq_btn_text();
+                    }
                     update_ui_state(hwnd);
                     break;
                 }
@@ -3029,42 +3169,73 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int lch = (int)SendMessageW(hCmbLch, CB_GETCURSEL, 0, 0);
                     int mode_idx = (int)SendMessageW(hCmbMode, CB_GETCURSEL, 0, 0);
                     int range_idx = (int)SendMessageW(hCmbRange, CB_GETCURSEL, 0, 0);
-                    char b_phy[32] = {0}, b_avg[32] = {0};
-                    GetWindowTextA(hEdtPhy, b_phy, sizeof(b_phy));
-                    GetWindowTextA(hEdtAvg, b_avg, sizeof(b_avg));
-                    uint32_t phy = (uint32_t)strtoul(b_phy, NULL, 10);
-                    uint32_t avg = (uint32_t)strtoul(b_avg, NULL, 10);
-
+                    uint32_t phy = 0, avg = 0;
+                    if (lch < 0 || mode_idx < 0 || range_idx < 0 ||
+                        !parse_edit_u32(hEdtPhy, 10, &phy) ||
+                        !parse_edit_u32(hEdtAvg, 10, &avg)) {
+                        set_status_msg(tr("[ОШИБКА] Проверьте числовые поля физ. входа и усреднения.",
+                                          "[ERROR] Invalid physical channel or averaging number."));
+                        break;
+                    }
+                    bool was_running = g_acq_running;
+                    if (was_running) {
+                        stop_acq_worker();
+                        update_acq_btn_text();
+                    }
                     EnterCriticalSection(&g_dev_cs);
                     int err = E502_StandConfigChannel(&g_dev, (uint32_t)lch, phy,
                                                       (uint32_t)mode_idx, (uint32_t)range_idx, avg);
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
-                        set_status_msg(tr("[OK] Канал LCH[%d] -> Физ.вход %u настроен (нужен Apply).",
-                                          "[OK] LCH[%d] -> Phy %u configured (unapplied)."), lch, phy);
+                        set_status_msg(was_running
+                                       ? tr("[OK] Канал LCH[%d] -> Физ.вход %u настроен (опрос приостановлен, нажмите Apply).",
+                                            "[OK] LCH[%d] -> Phy %u configured (polling paused, press Apply).")
+                                       : tr("[OK] Канал LCH[%d] -> Физ.вход %u настроен (нужен Apply).",
+                                            "[OK] LCH[%d] -> Phy %u configured (unapplied)."),
+                                       lch, phy);
                     } else {
                         set_status_msg(tr("[ОШИБКА] Настройка LCH[%d] отклонена: %s",
                                           "[ERROR] LCH[%d] config failed: %s"),
-                                       lch, E502_StandGetErrorStr(&g_dev));
+                                       lch, E502_StandErrorStr(err));
+                        if (was_running && g_dev.is_connected) {
+                            start_acq_worker(hwnd);
+                            update_acq_btn_text();
+                        }
                     }
                     update_ui_state(hwnd);
                     break;
                 }
 
                 case ID_BTN_PULLUP: {
-                    char buf[32] = {0};
-                    GetWindowTextA(hEdtPullup, buf, sizeof(buf));
-                    uint32_t mask = (uint32_t)strtoul(buf, NULL, 16);
+                    uint32_t mask = 0;
+                    if (!parse_edit_u32(hEdtPullup, 16, &mask)) {
+                        set_status_msg(tr("[ОШИБКА] Введите шестнадцатеричную маску (например 04 или 0x3C).",
+                                          "[ERROR] Enter a valid hex pull-up mask (e.g. 04 or 0x3C)."));
+                        break;
+                    }
+                    bool was_running = g_acq_running;
+                    if (was_running) {
+                        stop_acq_worker();
+                        update_acq_btn_text();
+                    }
                     EnterCriticalSection(&g_dev_cs);
                     int err = E502_StandSetPullups(&g_dev, mask);
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
-                        set_status_msg(tr("[OK] Маска подтяжки 0x%02X установлена (нужен Apply).",
-                                          "[OK] Pull-up mask set to 0x%02X (unapplied)."), mask);
+                        set_status_msg(was_running
+                                       ? tr("[OK] Маска подтяжки 0x%02X установлена (опрос приостановлен, нажмите Apply).",
+                                            "[OK] Pull-up mask set to 0x%02X (polling paused, press Apply).")
+                                       : tr("[OK] Маска подтяжки 0x%02X установлена (нужен Apply).",
+                                            "[OK] Pull-up mask set to 0x%02X (unapplied)."),
+                                       mask);
                     } else {
                         set_status_msg(tr("[ОШИБКА] Неверная маска подтяжки: %s",
                                           "[ERROR] Pull-up mask failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
+                        if (was_running && g_dev.is_connected) {
+                            start_acq_worker(hwnd);
+                            update_acq_btn_text();
+                        }
                     }
                     update_ui_state(hwnd);
                     break;
@@ -3077,14 +3248,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int err = E502_StandApplyConfig(&g_dev);
                     LeaveCriticalSection(&g_dev_cs);
                     if (err == X502_ERR_OK) {
+                        sync_scope_inputs();
                         set_status_msg(tr("[УСПЕХ] Конфигурация записана в регистры ПЛИС.",
                                           "[SUCCESS] Configuration committed to FPGA registers."));
                     } else {
                         set_status_msg(tr("[ОШИБКА] Сбой записи в ПЛИС: %s",
                                           "[ERROR] Apply failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
                     }
                     if (was_running && g_dev.is_connected) start_acq_worker(hwnd);
+                    update_acq_btn_text();
                     update_ui_state(hwnd);
                     break;
                 }
@@ -3092,11 +3265,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 case ID_BTN_DAC1:
                 case ID_BTN_DAC2: {
                     bool is_dac1 = (id == ID_BTN_DAC1);
-                    char buf[32] = {0};
-                    GetWindowTextA(is_dac1 ? hEdtDac1 : hEdtDac2, buf, sizeof(buf));
-                    char *end = NULL;
-                    double v = strtod(buf, &end);
-                    if (end == buf || !isfinite(v)) {
+                    double v = 0.0;
+                    if (!parse_edit_double(is_dac1 ? hEdtDac1 : hEdtDac2, &v)) {
                         set_status_msg(tr("[ОШИБКА] Некорректный формат напряжения ЦАП.",
                                           "[ERROR] Invalid DAC voltage format."));
                         break;
@@ -3111,7 +3281,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else {
                         set_status_msg(tr("[ОШИБКА] Запись в ЦАП отклонена: %s",
                                           "[ERROR] DAC write failed: %s"),
-                                       E502_StandGetErrorStr(&g_dev));
+                                       E502_StandErrorStr(err));
                     }
                     update_ui_state(hwnd);
                     break;
@@ -3120,14 +3290,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 case ID_BTN_SIM_SET: {
                     int phy = (int)SendMessageW(hCmbSimPhy, CB_GETCURSEL, 0, 0);
                     int wave = (int)SendMessageW(hCmbSimWave, CB_GETCURSEL, 0, 0);
-                    char b_amp[32], b_freq[32], b_offs[32], b_noise[32];
-                    GetWindowTextA(hEdtSimAmp, b_amp, sizeof(b_amp));
-                    GetWindowTextA(hEdtSimFreq, b_freq, sizeof(b_freq));
-                    GetWindowTextA(hEdtSimOffs, b_offs, sizeof(b_offs));
-                    GetWindowTextA(hEdtSimNoise, b_noise, sizeof(b_noise));
-                    E502_SimSetPhySignal((uint32_t)phy, (E502_SimWaveType)wave,
-                                         strtod(b_amp, NULL), strtod(b_freq, NULL),
-                                         strtod(b_offs, NULL), strtod(b_noise, NULL));
+                    double amp = 0.0, freq = 0.0, offs = 0.0, noise = 0.0;
+                    if (phy < 0 || wave < 0 ||
+                        !parse_edit_double(hEdtSimAmp, &amp) ||
+                        !parse_edit_double(hEdtSimFreq, &freq) || freq < 0.0 ||
+                        !parse_edit_double(hEdtSimOffs, &offs) ||
+                        !parse_edit_double(hEdtSimNoise, &noise) || noise < 0.0) {
+                        set_status_msg(tr("[ОШИБКА] Некорректные параметры сигнала имитатора.",
+                                          "[ERROR] Invalid simulator signal parameters."));
+                        break;
+                    }
+                    E502_SimSetPhySignal((uint32_t)phy, (E502_SimWaveType)wave, amp, freq, offs, noise);
                     set_status_msg(tr("[ИМИТАТОР] Обновлены параметры сигнала на физическом входе #%d.",
                                       "[SIM] Updated synthetic signal on Physical Input #%d."), phy);
                     break;
@@ -3171,7 +3344,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     long interval_ms = lround(1000.0 / hz);
                     if (interval_ms < 10) interval_ms = 10;
                     if (interval_ms > 5000) interval_ms = 5000;
+                    if (g_cs_init) EnterCriticalSection(&g_trace_cs);
                     g_poll_hz = 1000.0 / (double)interval_ms;
+                    if (g_cs_init) LeaveCriticalSection(&g_trace_cs);
                     update_acq_btn_text();
                     sync_scope_inputs();
                     set_status_msg(tr("[OK] Частота опроса GUI: %.1f Гц (интервал %ld мс).",
@@ -3192,8 +3367,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         bool was_running = g_acq_running;
                         if (was_running) stop_acq_worker();
                         EnterCriticalSection(&g_dev_cs);
-                        double req_acq = (g_dev.adc_freq_acq > 0.0) ? g_dev.adc_freq_acq : 2000000.0;
-                        int err = E502_StandSetAdcFreq(&g_dev, req_acq, f_frame);
+                        int err = E502_StandSetAdcFreq(&g_dev, 2000000.0, f_frame);
                         if (err == X502_ERR_OK) {
                             err = E502_StandApplyConfig(&g_dev);
                         }
@@ -3208,9 +3382,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         } else {
                             set_status_msg(tr("[ОШИБКА] Сбой установки частоты АЦП: %s",
                                               "[ERROR] Set ADC frequency failed: %s"),
-                                           E502_StandGetErrorStr(&g_dev));
+                                           E502_StandErrorStr(err));
                         }
                         if (was_running && g_dev.is_connected) start_acq_worker(hwnd);
+                        update_acq_btn_text();
                     } else {
                         g_dev.adc_freq_frame = f_frame;
                         sync_scope_inputs();
@@ -3398,11 +3573,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_APP_ACQ_ERROR: {
             int err = (int)wParam;
+            LONG msg_gen = (LONG)lParam;
+            if (msg_gen != InterlockedCompareExchange(&g_acq_gen, 0, 0)) {
+                return 0; /* Устаревшая ошибка от уже перезапущенного потока */
+            }
             stop_acq_worker();
             update_acq_btn_text();
             set_status_msg(tr("[ОШИБКА] Сбой чтения АЦП: %s (код %d)",
                               "[ERROR] ADC Read failed: %s (code %d)"),
-                           X502_GetErrorString(err), err);
+                           E502_StandErrorStr(err), err);
             update_ui_state(hwnd);
             return 0;
         }
@@ -3423,8 +3602,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_DESTROY:
             KillTimer(hwnd, ID_TIMER_ACQ);
+            KillTimer(hwnd, ID_TIMER_SELFTEST);
             stop_acq_worker();
-            free_cached_dc(&g_scope_memdc, &g_scope_membmp, &g_scope_bmp_w, &g_scope_bmp_h);
+            free_cached_dc(&g_scope_memdc, &g_scope_membmp, &g_scope_oldbmp, &g_scope_bmp_w, &g_scope_bmp_h);
+            for (int i = 0; i < MAX_VISIBLE_TRACES; i++) {
+                if (g_trace_pens[i]) {
+                    DeleteObject(g_trace_pens[i]);
+                    g_trace_pens[i] = NULL;
+                }
+            }
             EnterCriticalSection(&g_dev_cs);
             E502_StandDisconnect(&g_dev);
             LeaveCriticalSection(&g_dev_cs);
