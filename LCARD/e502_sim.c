@@ -297,6 +297,15 @@ void E502_SimSetPhySignal(uint32_t phy_ch, E502_SimWaveType type,
     sim_unlock();
 }
 
+void E502_SimSetPhyPhase(uint32_t phy_ch, double phase_rad) {
+    if (phy_ch >= X502_ADC_COMM_CH_CNT) return;
+    if (!isfinite(phase_rad)) return;
+    sim_lock();
+    ensure_sim_init();
+    g_phy_signals[phy_ch].phase_rad = phase_rad;
+    sim_unlock();
+}
+
 void E502_SimGetPhySignal(uint32_t phy_ch, E502_SimPhyChannel *out_sig) {
     if (phy_ch >= X502_ADC_COMM_CH_CNT || out_sig == NULL) return;
     sim_lock();

@@ -38,6 +38,7 @@ typedef struct {
 void E502_SimReset(void);
 void E502_SimSetPhySignal(uint32_t phy_ch, E502_SimWaveType type,
                           double amplitude, double freq_hz, double offset, double noise_amp);
+void E502_SimSetPhyPhase(uint32_t phy_ch, double phase_rad);
 void E502_SimGetPhySignal(uint32_t phy_ch, E502_SimPhyChannel *out_sig);
 void E502_SimStepTime(double dt_sec);
 double E502_SimGetTime(void);

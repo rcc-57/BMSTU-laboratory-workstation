@@ -259,6 +259,219 @@ static void test_streaming_pipeline(void) {
     printf("[PASS] test_streaming_pipeline\n");
 }
 
+static void test_quick_setup_and_acq_params(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+
+    /* Проверка вспомогательных справочных функций диапазона и 16-битной разрядности */
+    assert(fabs(E502_StandGetRangeVolts(X502_ADC_RANGE_10) - 10.0) < 1e-9);
+    assert(fabs(E502_StandGetRangeVolts(X502_ADC_RANGE_02) - 0.2) < 1e-9);
+    assert(E502_StandGetRangeVolts(99) == 0.0);
+    assert(fabs(E502_StandGetLsbVolts(X502_ADC_RANGE_10) - (20.0 / 65536.0)) < 1e-12);
+    assert(strcmp(E502_StandModeStr(X502_LCH_MODE_COMM), "COMM") == 0);
+    assert(strcmp(E502_StandModeStr(X502_LCH_MODE_DIFF), "DIFF") == 0);
+    assert(strcmp(E502_StandRangeStr(X502_ADC_RANGE_5), "+/-5 V") == 0);
+
+    /* Проверка E502_StandSetupChannels: 4 канала одним вызовом */
+    const uint32_t phys[4] = {0, 1, 2, 3};
+    assert(E502_StandSetupChannels(&dev, 4, phys, X502_LCH_MODE_COMM,
+                                   X502_ADC_RANGE_5, 1, 2000.0) == X502_ERR_OK);
+    assert(dev.lch_count == 4);
+    assert(dev.config_dirty == false);
+    assert(fabs(dev.adc_freq_frame - 2000.0) < 0.1);
+
+    /* Проверка E502_StandConfigureAcq: некорректная разрядность и длина блока отклоняются */
+    E502_AcqParams cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channel_count   = 4;
+    cfg.phy_channels[0] = 0;
+    cfg.phy_channels[1] = 1;
+    cfg.phy_channels[2] = 2;
+    cfg.phy_channels[3] = 3;
+    cfg.mode            = X502_LCH_MODE_COMM;
+    cfg.range           = X502_ADC_RANGE_10;
+    cfg.avg             = 1;
+    cfg.sample_rate_hz  = 1000.0;
+    cfg.bit_depth       = 24; /* E-502 аппаратно 16-разрядный */
+    cfg.block_length    = 256;
+    assert(E502_StandConfigureAcq(&dev, &cfg) == E502_STAND_ERR_BIT_DEPTH);
+
+    cfg.bit_depth    = E502_ADC_BIT_DEPTH;
+    cfg.block_length = E502_MAX_BLOCK_FRAMES + 1U;
+    assert(E502_StandConfigureAcq(&dev, &cfg) == E502_STAND_ERR_BLOCK_SIZE);
+
+    cfg.block_length = 256;
+    assert(E502_StandConfigureAcq(&dev, &cfg) == X502_ERR_OK);
+
+    E502_AcqParams actual;
+    assert(E502_StandGetAcqParams(&dev, &actual) == X502_ERR_OK);
+    assert(actual.channel_count == 4);
+    assert(actual.bit_depth == 16);
+    assert(actual.block_length == 256);
+    assert(fabs(actual.sample_rate_hz - 1000.0) < 0.1);
+    assert(fabs(actual.lsb_volts - (20.0 / 65536.0)) < 1e-12);
+
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_quick_setup_and_acq_params\n");
+}
+
+static void test_current_voltage_api(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+    assert(E502_StandSetupChannels(&dev, 4, NULL, X502_LCH_MODE_COMM,
+                                   X502_ADC_RANGE_10, 1, 1000.0) == X502_ERR_OK);
+
+    E502_SimSetPhySignal(0, E502_SIM_WAVE_DC, 0.0, 0.0,  1.25, 0.0);
+    E502_SimSetPhySignal(1, E502_SIM_WAVE_DC, 0.0, 0.0, -2.50, 0.0);
+    E502_SimSetPhySignal(2, E502_SIM_WAVE_DC, 0.0, 0.0,  3.75, 0.0);
+    E502_SimSetPhySignal(3, E502_SIM_WAVE_DC, 0.0, 0.0, -4.00, 0.0);
+
+    /* До первого чтения E502_StandGetLastVoltage возвращает E502_STAND_ERR_NO_DATA */
+    double v = 0.0;
+    assert(E502_StandGetLastVoltage(&dev, 0, &v) == E502_STAND_ERR_NO_DATA);
+
+    /* Одиночное чтение текущего напряжения одного канала */
+    assert(E502_StandReadVoltage(&dev, 2, &v, 500) == X502_ERR_OK);
+    assert(fabs(v - 3.75) < 0.001);
+    assert(E502_StandReadVoltage(&dev, 4, &v, 500) == X502_ERR_INVALID_LCH_NUMBER);
+
+    /* Чтение текущих напряжений всех 4 каналов с проверкой вместимости буфера */
+    double arr_small[2] = {0};
+    double arr[4] = {0};
+    uint32_t out_cnt = 0;
+    assert(E502_StandReadVoltages(&dev, arr_small, 2, &out_cnt, 500) == X502_ERR_INSUFFICIENT_ARRAY_SIZE);
+    assert(E502_StandReadVoltages(&dev, arr, 4, &out_cnt, 500) == X502_ERR_OK);
+    assert(out_cnt == 4);
+    assert(fabs(arr[0] -  1.25) < 0.001);
+    assert(fabs(arr[1] - -2.50) < 0.001);
+    assert(fabs(arr[2] -  3.75) < 0.001);
+    assert(fabs(arr[3] - -4.00) < 0.001);
+
+    /* Неблокирующее чтение кэша последнего напряжения */
+    assert(E502_StandGetLastVoltage(&dev, 1, &v) == X502_ERR_OK);
+    assert(fabs(v - (-2.50)) < 0.001);
+    assert(E502_StandGetLastVoltage(&dev, 3, &v) == X502_ERR_OK);
+    assert(fabs(v - (-4.00)) < 0.001);
+
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_current_voltage_api\n");
+}
+
+static void test_block_read_and_display(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+    assert(E502_StandSetupChannels(&dev, 4, NULL, X502_LCH_MODE_COMM,
+                                   X502_ADC_RANGE_10, 1, 1000.0) == X502_ERR_OK);
+
+    /* Границы размера блока и расчёт байтов */
+    assert(E502_StandSetBlockSize(&dev, 0) == E502_STAND_ERR_BLOCK_SIZE);
+    assert(E502_StandSetBlockSize(&dev, E502_MAX_BLOCK_FRAMES + 1U) == E502_STAND_ERR_BLOCK_SIZE);
+    assert(E502_StandSetBlockSize(&dev, 256) == X502_ERR_OK);
+
+    uint32_t blk_f = 0, blk_s = 0, blk_b = 0;
+    assert(E502_StandGetBlockSize(&dev, &blk_f, &blk_s, &blk_b) == X502_ERR_OK);
+    assert(blk_f == 256 && blk_s == 1024 && blk_b == 4096);
+
+    /* Сигналы: CH0 = синус 4В/125Гц (ровно 8 отсч./период при 1 кГц -> точные пики +-4В и 32 периода),
+       CH1 = DC +2.0В, CH2 = DC -3.0В, CH3 = DC +0.5В */
+    E502_SimSetPhySignal(0, E502_SIM_WAVE_SINE, 4.0, 125.0, 0.0, 0.0);
+    E502_SimSetPhySignal(1, E502_SIM_WAVE_DC,   0.0,   0.0, 2.0, 0.0);
+    E502_SimSetPhySignal(2, E502_SIM_WAVE_DC,   0.0,   0.0,-3.0, 0.0);
+    E502_SimSetPhySignal(3, E502_SIM_WAVE_DC,   0.0,   0.0, 0.5, 0.0);
+
+    double buf[256 * 4];
+    E502_BlockInfo info;
+    assert(E502_StandReadBlock(&dev, buf, 100, 256, 1000, &info) == X502_ERR_INSUFFICIENT_ARRAY_SIZE);
+    assert(E502_StandReadBlock(&dev, buf, 256 * 4, 0, 1000, &info) == X502_ERR_OK);
+    assert(dev.stream_running == false); /* поток должен быть автоматически остановлен */
+    assert(info.ch_count == 4);
+    assert(info.frames_requested == 256);
+    assert(info.frames_read == 256);
+    assert(info.samples_read == 1024);
+    assert(info.raw_bytes == 4096);
+    assert(info.volts_bytes == 8192);
+    assert(info.adc_bits == 16);
+    assert(fabs(info.duration_sec - 0.256) < 0.001);
+    assert(fabs(info.max_volts[0] - 4.0) < 0.05);
+    assert(fabs(info.min_volts[0] + 4.0) < 0.05);
+    assert(fabs(info.rms_volts[0] - (4.0 / sqrt(2.0))) < 0.1);
+    assert(fabs(info.current_volts[1] - 2.0) < 0.001);
+    assert(fabs(info.avg_volts[2] + 3.0) < 0.001);
+    assert(fabs(info.rms_volts[3] - 0.5) < 0.001);
+    assert(dev.last_block_frames == 256 && dev.last_block_bytes == 4096);
+
+    /* Извлечение одного канала из чередующегося блока */
+    double ch1_only[256];
+    assert(E502_StandExtractChannel(buf, info.frames_read, info.ch_count, 1, ch1_only) == X502_ERR_OK);
+    for (uint32_t f = 0; f < 256; f++) {
+        assert(fabs(ch1_only[f] - 2.0) < 0.001);
+    }
+
+    /* Форматирование текстовой сводки блока */
+    char report[2048];
+    int len = E502_StandFormatBlockInfo(&dev, &info, report, sizeof(report));
+    assert(len > 0);
+    assert(strstr(report, "256 / 256") != NULL);
+    assert(strstr(report, "4096 B raw") != NULL);
+    assert(strstr(report, "16-bit ADC") != NULL);
+
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_block_read_and_display\n");
+}
+
+typedef struct {
+    uint32_t blocks_seen;
+    uint32_t stop_after;
+    uint32_t total_frames;
+} StreamCbCtx;
+
+static bool test_stream_cb(const E502_StandDevice *dev, const E502_BlockInfo *info,
+                           const double *volts, void *user_data) {
+    (void)dev;
+    assert(info != NULL && volts != NULL);
+    assert(info->ch_count == 4 && info->frames_read == 64 && info->raw_bytes == 64U * 4U * 4U);
+    StreamCbCtx *ctx = (StreamCbCtx *)user_data;
+    ctx->blocks_seen++;
+    ctx->total_frames += info->frames_read;
+    return (ctx->stop_after == 0) || (ctx->blocks_seen < ctx->stop_after);
+}
+
+static void test_continuous_stream_run(void) {
+    E502_SimReset();
+    E502_StandDevice dev;
+    E502_StandInitStruct(&dev);
+    assert(E502_StandConnectUSB(&dev, "E502-SIM-0001") == X502_ERR_OK);
+    assert(E502_StandSetupChannels(&dev, 4, NULL, X502_LCH_MODE_COMM,
+                                   X502_ADC_RANGE_10, 1, 1000.0) == X502_ERR_OK);
+
+    /* E502_StandStreamReadBlock без запущенного потока должен вернуть ошибку */
+    double tmp[64 * 4];
+    E502_BlockInfo info;
+    assert(E502_StandStreamReadBlock(&dev, tmp, 64 * 4, 64, 100, &info) == X502_ERR_STREAM_IS_NOT_RUNNING);
+
+    /* Непрерывное чтение с ограничением max_blocks = 5 */
+    StreamCbCtx ctx1 = {0, 0, 0};
+    assert(E502_StandStreamRun(&dev, 64, 5, 1000, test_stream_cb, &ctx1) == X502_ERR_OK);
+    assert(ctx1.blocks_seen == 5 && ctx1.total_frames == 320);
+    assert(dev.stream_running == false);
+
+    /* Непрерывное чтение (max_blocks = 0) с досрочной остановкой из callback на 3-м блоке */
+    StreamCbCtx ctx2 = {0, 3, 0};
+    assert(E502_StandStreamRun(&dev, 64, 0, 1000, test_stream_cb, &ctx2) == X502_ERR_OK);
+    assert(ctx2.blocks_seen == 3 && ctx2.total_frames == 192);
+    assert(dev.stream_running == false);
+    assert(dev.total_frames_read == 512);
+
+    E502_StandDisconnect(&dev);
+    printf("[PASS] test_continuous_stream_run\n");
+}
+
 int main(void) {
     printf("=== Running E-502 Stand Unit & Synthetic Signal Tests ===\n");
     test_lifecycle_and_leaks();
@@ -266,6 +479,10 @@ int main(void) {
     test_synthetic_signals_and_dsp();
     test_adc_frequency_control();
     test_streaming_pipeline();
+    test_quick_setup_and_acq_params();
+    test_current_voltage_api();
+    test_block_read_and_display();
+    test_continuous_stream_run();
     printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

@@ -72,22 +72,39 @@ static void print_help(void) {
     printf("\n==================== L-Card E-502 CLI Commands ====================\n"
            "  scan                           - Scan USB bus for available modules\n"
            "  open [serial]                  - Connect via USB (first found if omitted)\n"
-           "  info                           - Show hardware info, board rev, and status\n"
+           "  info                           - Show hardware info, params, block size & status\n"
+           "  setup <N> <fs_hz> [block_len]  - Quick setup: N channels (1..4..%d), Fs (Hz), block len\n"
            "  ch_cnt <N>                     - Set number of active logical channels (1..%d)\n"
            "  ch_set <lch> <phy> <m> <r> <a> - Configure logical channel <lch>:\n"
            "                                   <phy>: physical ch (0..31 COMM, 0..15 DIFF)\n"
            "                                   <m>  : mode (0=COMM, 1=DIFF, 2=ZERO)\n"
            "                                   <r>  : range (0=10V, 1=5V, 2=2V, 3=1V, 4=0.5V, 5=0.2V)\n"
            "                                   <a>  : averaging factor (0=off/auto, 1..128)\n"
+           "  freq <f_frame_hz>              - Set per-channel sampling rate (Hz)\n"
+           "  block_sz <frames>              - Set default block length (1..%u frames/ch)\n"
            "  pullup <hex_mask>              - Set pull-up/pull-down bitmask (e.g. 0x04 for SYN1)\n"
            "  apply                          - Commit and write configuration to FPGA registers\n"
+           "  volts                          - Read & display current voltage of all active channels\n"
            "  adc [count]                    - Read and display 1 or [count] ADC frames (in Volts)\n"
+           "  block [len] [preview]          - Read block, display block size, stats & preview frames\n"
+           "  stream [len] [blocks]          - Continuous streaming (blocks=0 -> until Ctrl+C)\n"
            "  dac <1|2> <volts>              - Output voltage <volts> (-5.0..+5.0 V) to DAC1 or DAC2\n"
            "  blink                          - Blink LED1 on front panel for visual identification\n"
            "  close                          - Disconnect and release device handle\n"
            "  help                           - Show this help message\n"
            "  exit                           - Disconnect and exit CLI\n"
-           "===================================================================\n\n", STAND_MAX_CHANNELS);
+           "===================================================================\n\n",
+           STAND_MAX_CHANNELS, STAND_MAX_CHANNELS, E502_MAX_BLOCK_FRAMES);
+}
+
+static bool cli_stream_callback(const E502_StandDevice *dev, const E502_BlockInfo *info,
+                                const double *volts, void *user_data) {
+    uint32_t *blk_idx = (uint32_t *)user_data;
+    (*blk_idx)++;
+    printf("\n=== Stream Block #%u ===\n", *blk_idx);
+    E502_StandPrintBlock(dev, info, volts, 0);
+    fflush(stdout);
+    return !g_stop_requested;
 }
 
 /* Print current hardware info and channel mapping */
@@ -113,6 +130,14 @@ static void print_status(const E502_StandDevice *dev) {
     printf("  FPGA Config Sync  : %s\n",
            dev->config_dirty ? "DIRTY (needs 'apply')" : "SYNCHRONIZED");
     printf("  Digital Pull-ups  : 0x%02X\n", dev->pullups_mask);
+    printf("  ADC Sampling Rate : %.2f Hz/ch (F_acq = %.2f Hz) | Resolution: %u-bit\n",
+           dev->adc_freq_frame, dev->adc_freq_acq, E502_ADC_BIT_DEPTH);
+    uint32_t blk_f = 0, blk_s = 0, blk_b = 0;
+    E502_StandGetBlockSize(dev, &blk_f, &blk_s, &blk_b);
+    printf("  Block Size Config : %u frames/ch (%u samples, %u bytes raw)\n", blk_f, blk_s, blk_b);
+    printf("  Last Read Block   : %u frames/ch (%u samples, %u bytes raw) | Total frames: %llu\n",
+           dev->last_block_frames, dev->last_block_samples, dev->last_block_bytes,
+           (unsigned long long)dev->total_frames_read);
     printf("  DAC Outputs       : DAC1 = %.3f V | DAC2 = %.3f V\n",
            dev->dac_volts[0], dev->dac_volts[1]);
 
@@ -201,6 +226,131 @@ int main(void) {
             }
         } else if (strcmp(cmd, "info") == 0 || strcmp(cmd, "status") == 0) {
             print_status(&stand);
+        } else if (strcmp(cmd, "setup") == 0) {
+            char t_ch[32] = {0}, t_fs[64] = {0}, t_bl[32] = {0}, extra[2] = {0};
+            uint32_t cnt = 0, bl = 0;
+            double fs = 0.0;
+            int n = sscanf(line, "%*s %31s %63s %31s %1s", t_ch, t_fs, t_bl, extra);
+            if ((n == 2 || n == 3) &&
+                parse_u32_strict(t_ch, 10, &cnt) &&
+                parse_double_strict(t_fs, &fs) &&
+                (n == 2 || parse_u32_strict(t_bl, 10, &bl))) {
+                E502_AcqParams cfg;
+                memset(&cfg, 0, sizeof(cfg));
+                cfg.channel_count  = cnt;
+                for (uint32_t i = 0; i < cnt && i < STAND_MAX_CHANNELS; i++) {
+                    cfg.phy_channels[i] = i;
+                }
+                cfg.mode           = X502_LCH_MODE_COMM;
+                cfg.range          = X502_ADC_RANGE_10;
+                cfg.avg            = 1;
+                cfg.sample_rate_hz = fs;
+                cfg.bit_depth      = E502_ADC_BIT_DEPTH;
+                cfg.block_length   = (n == 3) ? bl : stand.block_frames;
+                if (E502_StandConfigureAcq(&stand, &cfg) == X502_ERR_OK) {
+                    E502_AcqParams actual;
+                    E502_StandGetAcqParams(&stand, &actual);
+                    printf("[OK] Configured %u ch, Fs=%.2f Hz/ch, %u-bit (LSB=%.5f V), block=%u frames/ch.\n",
+                           actual.channel_count, actual.sample_rate_hz,
+                           actual.bit_depth, actual.lsb_volts, actual.block_length);
+                } else {
+                    printf("[ERROR] Setup failed: %s\n", E502_StandGetErrorStr(&stand));
+                }
+            } else {
+                printf("Usage: setup <ch_cnt 1..%d> <fs_hz> [block_len]\n", STAND_MAX_CHANNELS);
+            }
+        } else if (strcmp(cmd, "freq") == 0) {
+            char tok[64] = {0}, extra[2] = {0};
+            double fs = 0.0;
+            if (sscanf(line, "%*s %63s %1s", tok, extra) == 1 && parse_double_strict(tok, &fs)) {
+                if (E502_StandSetAdcFreq(&stand, 2000000.0, fs) == X502_ERR_OK) {
+                    printf("[OK] ADC freq set: f_frame=%.2f Hz/ch, f_acq=%.2f Hz. Run 'apply' to commit.\n",
+                           stand.adc_freq_frame, stand.adc_freq_acq);
+                } else {
+                    printf("[ERROR] Set freq failed: %s\n", E502_StandGetErrorStr(&stand));
+                }
+            } else {
+                printf("Usage: freq <f_frame_hz>\n");
+            }
+        } else if (strcmp(cmd, "block_sz") == 0) {
+            char tok[32] = {0}, extra[2] = {0};
+            uint32_t bl = 0;
+            if (sscanf(line, "%*s %31s %1s", tok, extra) == 1 && parse_u32_strict(tok, 10, &bl)) {
+                if (E502_StandSetBlockSize(&stand, bl) == X502_ERR_OK) {
+                    uint32_t f = 0, s = 0, b = 0;
+                    E502_StandGetBlockSize(&stand, &f, &s, &b);
+                    printf("[OK] Block size set: %u frames/ch (%u samples, %u bytes raw).\n", f, s, b);
+                } else {
+                    printf("[ERROR] Block size failed: %s\n", E502_StandGetErrorStr(&stand));
+                }
+            } else {
+                printf("Usage: block_sz <frames 1..%u>\n", E502_MAX_BLOCK_FRAMES);
+            }
+        } else if (strcmp(cmd, "volts") == 0) {
+            double volts[STAND_MAX_CHANNELS];
+            uint32_t ch_cnt = 0;
+            if (E502_StandReadVoltages(&stand, volts, STAND_MAX_CHANNELS, &ch_cnt, 1000) == X502_ERR_OK) {
+                printf("Current Voltages (%u ch, %u-bit ADC):\n", ch_cnt, E502_ADC_BIT_DEPTH);
+                for (uint32_t c = 0; c < ch_cnt; c++) {
+                    printf("  LCH[%2u] (Phy %2u, %s, %s): %+8.4f V\n",
+                           c, stand.lch_cfg[c].phy_ch,
+                           E502_StandModeStr(stand.lch_cfg[c].mode),
+                           E502_StandRangeStr(stand.lch_cfg[c].range),
+                           volts[c]);
+                }
+            } else {
+                printf("[ERROR] Read voltages failed: %s\n", E502_StandGetErrorStr(&stand));
+            }
+        } else if (strcmp(cmd, "block") == 0) {
+            char t_len[32] = {0}, t_prev[32] = {0}, extra[2] = {0};
+            uint32_t len = 0, prev = 3;
+            int n = sscanf(line, "%*s %31s %31s %1s", t_len, t_prev, extra);
+            bool ok = (n <= 0);
+            if (n == 1) ok = parse_u32_strict(t_len, 10, &len);
+            else if (n == 2) ok = parse_u32_strict(t_len, 10, &len) && parse_u32_strict(t_prev, 10, &prev);
+            if (!ok) {
+                printf("Usage: block [frames_per_ch] [preview_frames]\n");
+                continue;
+            }
+            uint32_t use_len = (len > 0) ? len : stand.block_frames;
+            uint32_t ch_cnt = (stand.lch_count > 0 && stand.lch_count <= STAND_MAX_CHANNELS) ? stand.lch_count : 1U;
+            if (use_len == 0 || use_len > E502_MAX_BLOCK_FRAMES) {
+                printf("[ERROR] Invalid block length (1..%u).\n", E502_MAX_BLOCK_FRAMES);
+                continue;
+            }
+            uint32_t total = use_len * ch_cnt;
+            double *buf = (double *)malloc((size_t)total * sizeof(double));
+            if (buf == NULL) {
+                printf("[ERROR] Out of memory.\n");
+                continue;
+            }
+            E502_BlockInfo info;
+            if (E502_StandReadBlock(&stand, buf, total, use_len, 2000, &info) == X502_ERR_OK) {
+                E502_StandPrintBlock(&stand, &info, buf, prev);
+            } else {
+                printf("[ERROR] Block read failed: %s\n", E502_StandGetErrorStr(&stand));
+            }
+            free(buf);
+        } else if (strcmp(cmd, "stream") == 0) {
+            char t_len[32] = {0}, t_cnt[32] = {0}, extra[2] = {0};
+            uint32_t len = 0, blk_cnt = 5;
+            int n = sscanf(line, "%*s %31s %31s %1s", t_len, t_cnt, extra);
+            bool ok = (n <= 0);
+            if (n == 1) ok = parse_u32_strict(t_len, 10, &len);
+            else if (n == 2) ok = parse_u32_strict(t_len, 10, &len) && parse_u32_strict(t_cnt, 10, &blk_cnt);
+            if (!ok) {
+                printf("Usage: stream [frames_per_ch] [max_blocks (0=infinite)]\n");
+                continue;
+            }
+            uint32_t idx = 0;
+            g_stop_requested = 0;
+            int err = E502_StandStreamRun(&stand, len, blk_cnt, 2000, cli_stream_callback, &idx);
+            if (err != X502_ERR_OK) {
+                printf("[ERROR] Stream failed: %s\n", E502_StandGetErrorStr(&stand));
+            } else {
+                printf("[OK] Continuous stream completed (%u block(s) read).\n", idx);
+            }
+            g_stop_requested = 0;
         } else if (strcmp(cmd, "ch_cnt") == 0) {
             char tok[32] = {0}, extra[2] = {0};
             uint32_t cnt = 0;
