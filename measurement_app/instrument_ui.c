@@ -163,19 +163,33 @@ static void copy_diagnostics(const InstrumentState *s)
 
 static void measurement_history(AkipDevice *d)
 {
+    const int window_seconds = 30;
     igSeparatorText("График измерений");
-    igText("%zu / %d отсчётов · %s · ось X в секундах",
-           d->history_count, AKIP_HISTORY, d->history_unit[0] ? d->history_unit : "единица появится после отсчёта");
+    igText("Последние %d с · %s", window_seconds,
+           d->history_unit[0] ? d->history_unit : "единица появится после отсчёта");
     if (igBeginChild_Str("history", (ImVec2){0, 190}, ImGuiChildFlags_Borders, 0)) {
         ImVec2 origin = igGetCursorScreenPos(), size = igGetContentRegionAvail();
         ImVec2 top = {origin.x + 76, origin.y + 16};
-        ImVec2 bottom = {origin.x + size.x - 12, origin.y + size.y - 26};
+        ImVec2 bottom = {origin.x + size.x - 14, origin.y + size.y - 30};
         ImDrawList *draw = igGetWindowDrawList();
         ImDrawList_AddLine(draw, top, (ImVec2){top.x, bottom.y}, 0xFF777777u, 1);
         ImDrawList_AddLine(draw, (ImVec2){top.x, bottom.y}, bottom, 0xFF777777u, 1);
+        const double end = d->history_count ? sample_at(d, d->history_count - 1).time : 0;
+        const double start = end - window_seconds;
+        size_t first_visible = 0;
+        while (first_visible < d->history_count && sample_at(d, first_visible).time < start)
+            ++first_visible;
+        for (int tick = 0; tick <= 3; ++tick) {
+            const float x = top.x + (bottom.x - top.x) * (float)tick / 3;
+            char label[16];
+            snprintf(label, sizeof(label), "%d с", (tick - 3) * window_seconds / 3);
+            float label_width = igCalcTextSize(label, NULL, false, 0).x;
+            ImDrawList_AddLine(draw, (ImVec2){x, bottom.y}, (ImVec2){x, bottom.y + 4}, 0xFF777777u, 1);
+            ImDrawList_AddText_Vec2(draw, (ImVec2){x - label_width / 2, bottom.y + 6}, 0xFFCCCCCCu, label, NULL);
+        }
         size_t valid = 0;
         double min = 0, max = 0;
-        for (size_t i = 0; i < d->history_count; ++i) {
+        for (size_t i = first_visible; i < d->history_count; ++i) {
             AkipSample sample = sample_at(d, i);
             if (!sample.valid) continue;
             if (!valid || sample.value < min) min = sample.value;
@@ -188,16 +202,14 @@ static void measurement_history(AkipDevice *d)
             double span = max - min;
             double pad = span > 0 ? span * 0.1 : (min < 0 ? -min : min) * 0.01 + 1e-9;
             min -= pad; max += pad;
-            double first = sample_at(d, 0).time;
-            double duration = sample_at(d, d->history_count - 1).time - first;
-            if (duration <= 0) duration = 1;
             bool previous_valid = false;
             ImVec2 previous = {0, 0};
-            for (size_t i = 0; i < d->history_count; ++i) {
+            ImDrawList_PushClipRect(draw, top, bottom, true);
+            for (size_t i = first_visible; i < d->history_count; ++i) {
                 AkipSample sample = sample_at(d, i);
                 if (!sample.valid) { previous_valid = false; continue; }
                 ImVec2 point = {
-                    top.x + (float)((sample.time - first) / duration) * (bottom.x - top.x),
+                    top.x + (float)((sample.time - start) / window_seconds) * (bottom.x - top.x),
                     bottom.y - (float)((sample.value - min) / (max - min)) * (bottom.y - top.y)
                 };
                 if (previous_valid) ImDrawList_AddLine(draw, previous, point, 0xFFF7C46Bu, 1.5f);
@@ -205,13 +217,12 @@ static void measurement_history(AkipDevice *d)
                                         (ImVec2){point.x + 2, point.y + 2}, 0xFFF7C46Bu, 0, 0);
                 previous = point; previous_valid = true;
             }
+            ImDrawList_PopClipRect(draw);
             char label[48];
             snprintf(label, sizeof(label), "%.5g", max);
             ImDrawList_AddText_Vec2(draw, (ImVec2){origin.x, top.y}, 0xFFCCCCCCu, label, NULL);
             snprintf(label, sizeof(label), "%.5g", min);
             ImDrawList_AddText_Vec2(draw, (ImVec2){origin.x, bottom.y - 12}, 0xFFCCCCCCu, label, NULL);
-            snprintf(label, sizeof(label), "0 ... %.1f s", duration);
-            ImDrawList_AddText_Vec2(draw, (ImVec2){top.x, bottom.y + 6}, 0xFFCCCCCCu, label, NULL);
         }
         igDummy(size);
     }
