@@ -143,8 +143,14 @@ int main(int argc, char **argv)
          * This test never changes measurement state. */
         if (smoke_test && frames == 30)
             glfwSetWindowSize(window, comparison_port ? 480 : 800, comparison_port ? 230 : 820);
+        if (smoke_test && demo && frames == 60) instrument.experiment_kind = 2;
         if (smoke_test && frames == 120) glfwSetWindowShouldClose(window, GLFW_TRUE);
     }
+    bool thermal_was_running = instrument.thermal.running;
+    thermal_stop(&instrument.thermal, &instrument.itech, &instrument.trace, glfwGetTime(), "Приложение закрывается.");
+    if (thermal_was_running && instrument.itech.fault)
+        MessageBoxW(NULL, L"Проверьте и выключите выход на панели источника.",
+                    L"Останов теплового опыта", MB_OK | MB_ICONWARNING);
     gpd_disconnect(&instrument.source);
     itech_disconnect(&instrument.itech);
     akip_device_disconnect(device);

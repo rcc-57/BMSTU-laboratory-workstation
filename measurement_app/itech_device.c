@@ -156,12 +156,23 @@ static bool read_settings(ItechDevice *device)
     double volts[3], amps[3];
     if (!read_channels(device->session, "APP:VOLT?", volts) ||
         !read_channels(device->session, "APP:CURR?", amps) ||
-        volts[0] < 0 || volts[0] > 31.5 || amps[0] < 0 || amps[0] > 3.2)
+        volts[0] < 0 || volts[0] > 31.5 || amps[0] < 0 || amps[0] > 3.2 ||
+        volts[1] < 0 || volts[1] > 31.5 || amps[1] < 0 || amps[1] > 3.2)
         return false;
     device->millivolts = (int)lround(volts[0] * 1000);
     device->milliamps = (int)lround(amps[0] * 1000);
+    device->fan_mv = (int)lround(volts[1] * 1000);
+    device->fan_ma = (int)lround(amps[1] * 1000);
+    device->channel3_zero = volts[2] == 0;
     device->other_channels_zero = volts[1] == 0 && volts[2] == 0;
     return true;
+}
+
+static bool expected_channels(const ItechDevice *device)
+{
+    if (!device->thermal) return device->other_channels_zero;
+    return device->channel3_zero && device->fan_mv == device->fan_setpoint.millivolts &&
+           device->fan_ma == device->fan_setpoint.milliamps;
 }
 
 static bool read_state(ItechDevice *device, double now)
@@ -184,15 +195,22 @@ static bool read_state(ItechDevice *device, double now)
     if (end == reply || *end != '\0' || status < 0 || status > 65535) return false;
     device->voltage = volts[0];
     device->current = amps[0];
+    device->fan_voltage = volts[1];
+    device->fan_current = amps[1];
     device->independent = !series && !parallel && !tracking;
     device->mode = (status & 3) == 1 ? ITECH_MODE_CV : (status & 3) == 2 ? ITECH_MODE_CC : ITECH_MODE_UNKNOWN;
     const bool changed = old_mv != device->millivolts || old_ma != device->milliamps;
-    if (changed || !device->independent || !device->other_channels_zero || (status & 512))
+    if (changed || !device->independent || !expected_channels(device) || (status & 512))
         device->settings_verified = false;
     if (device->armed && device->output &&
-        (!device->settings_verified || device->voltage > device->limits.max_voltage + 0.03 ||
-         device->current > device->limits.max_current + 0.01 ||
-         device->voltage * device->current > device->limits.max_power + 0.03))
+        (!device->settings_verified || fabs(device->voltage) > device->limits.max_voltage + 0.03 ||
+         fabs(device->current) > device->limits.max_current + 0.01 ||
+         fabs(device->voltage * device->current) > device->limits.max_power + 0.03))
+        return false;
+    if (device->thermal && device->output &&
+        (fabs(device->fan_voltage) > device->fan_mv / 1000.0 + 0.03 ||
+         fabs(device->fan_current) > device->fan_ma / 1000.0 + 0.01 ||
+         fabs(volts[2]) > 0.03 || fabs(amps[2]) > 0.01))
         return false;
     device->measured_at = now;
     device->next_poll = now + 0.5;
@@ -240,16 +258,30 @@ bool itech_limits_match(const ItechDevice *device, LabLimits limits)
 
 bool itech_can_apply(const ItechDevice *device)
 {
-    return device->ready && device->independent && device->other_channels_zero &&
+    return device->ready && !device->thermal && device->independent && device->other_channels_zero &&
            (!device->output || device->armed);
 }
 
-static bool write_pair(ItechDevice *device, int mv, int ma)
+static bool write_pair(ItechDevice *device, int channel, int mv, int ma)
 {
     char command[48];
-    snprintf(command, sizeof(command), "APPL CH1,%d.%03d,%d.%03d", mv / 1000, mv % 1000, ma / 1000, ma % 1000);
-    return send(device->session, command) && read_settings(device) && device->millivolts == mv &&
-           device->milliamps == ma && device->other_channels_zero;
+    snprintf(command, sizeof(command), "APPL CH%d,%d.%03d,%d.%03d",
+             channel, mv / 1000, mv % 1000, ma / 1000, ma % 1000);
+    return send(device->session, command) && read_settings(device) && expected_channels(device) &&
+           (channel == 1 ? device->millivolts == mv && device->milliamps == ma
+                         : device->fan_mv == mv && device->fan_ma == ma);
+}
+
+static bool write_heater(ItechDevice *device, LabSetpoint target)
+{
+    int old_mv = device->millivolts, old_ma = device->milliamps;
+    int low_mv = target.millivolts < old_mv ? target.millivolts : old_mv;
+    int low_ma = target.milliamps < old_ma ? target.milliamps : old_ma;
+    /* A mixed change uses a pair safe under either envelope. */
+    if (device->output && (low_mv != old_mv || low_ma != old_ma) &&
+        (low_mv != target.millivolts || low_ma != target.milliamps) &&
+        !write_pair(device, 1, low_mv, low_ma)) return false;
+    return write_pair(device, 1, target.millivolts, target.milliamps);
 }
 
 void itech_apply(ItechDevice *device, LabLimits limits, double now)
@@ -265,11 +297,7 @@ void itech_apply(ItechDevice *device, LabLimits limits, double now)
         snprintf(device->message, sizeof(device->message), "Выключите выход перед изменением пределов.");
         return;
     }
-    /* Each intermediate pair stays inside both the old and new envelopes. */
-    int low_mv = target.millivolts < device->millivolts ? target.millivolts : device->millivolts;
-    int low_ma = target.milliamps < device->milliamps ? target.milliamps : device->milliamps;
-    if ((device->output && !write_pair(device, low_mv, low_ma)) ||
-        !write_pair(device, target.millivolts, target.milliamps)) {
+    if (!write_heater(device, target)) {
         abort_session(device, "Уставки CH1 не подтверждены обратным чтением.");
         return;
     }
@@ -303,7 +331,71 @@ void itech_disable(ItechDevice *device, double now)
         return;
     }
     device->armed = device->settings_verified = false;
+    if (device->thermal) {
+        device->fan_setpoint.millivolts = 0;
+        if (!write_pair(device, 2, 0, device->fan_setpoint.milliamps) ||
+            !write_pair(device, 1, 0, device->milliamps)) {
+            abort_session(device, "Выход выключен. Установите 0 В на CH1 и CH2 с панели источника.");
+            return;
+        }
+        device->thermal = false;
+    }
     snprintf(device->message, sizeof(device->message), "Выход выключен, состояние подтверждено.");
+}
+
+bool itech_thermal_start(ItechDevice *device, LabLimits limits, LabSetpoint fan, double now)
+{
+    LabSetpoint heater;
+    limits.voltage = 0;
+    if (!itech_can_apply(device) || device->output || !lab_limit_output(&limits, &heater) ||
+        !heater.milliamps || fan.millivolts < 0 || fan.millivolts > 30000 ||
+        fan.milliamps < 1 || fan.milliamps > 3000) return false;
+    if (!read_state(device, now)) {
+        abort_session(device, "Не удалось проверить источник перед пуском ПИД.");
+        return false;
+    }
+    if (!itech_can_apply(device) || device->output) return false;
+    /* If setup fails after we begin changing channels, attempt a global stop. */
+    device->armed = true;
+    if (!write_pair(device, 1, 0, heater.milliamps)) {
+        abort_session(device, "Начальная уставка CH1 не подтверждена.");
+        return false;
+    }
+    device->thermal = true;
+    device->fan_setpoint = fan;
+    if (!write_pair(device, 2, fan.millivolts, fan.milliamps) ||
+        !read_state(device, now) || device->output || !device->independent ||
+        !expected_channels(device) || device->millivolts || device->milliamps != heater.milliamps) {
+        abort_session(device, "Уставки теплового опыта не подтверждены. Проверьте выход и уставки с панели.");
+        return false;
+    }
+    device->limits = limits;
+    device->settings_verified = true;
+    if (!send(device->session, "OUTP 1") || !read_state(device, now) || !device->output) {
+        abort_session(device, "Включение выхода для ПИД не подтверждено.");
+        return false;
+    }
+    snprintf(device->message, sizeof(device->message), "ПИД управляет CH1. Напряжение вентилятора задано на CH2.");
+    return true;
+}
+
+bool itech_thermal_update(ItechDevice *device, double voltage, double now)
+{
+    LabSetpoint target;
+    LabLimits limits = device->limits;
+    limits.voltage = voltage;
+    if (!device->ready || !device->thermal || !device->output ||
+        !lab_limit_output(&limits, &target)) return false;
+    if (!read_state(device, now) || !device->output || !device->settings_verified) {
+        abort_session(device, "Источник не подтвердил состояние при работе ПИД.");
+        return false;
+    }
+    if ((target.millivolts != device->millivolts || target.milliamps != device->milliamps) &&
+        !write_heater(device, target)) {
+        abort_session(device, "Уставка ПИД на CH1 не подтверждена.");
+        return false;
+    }
+    return true;
 }
 
 void itech_disconnect(ItechDevice *device)

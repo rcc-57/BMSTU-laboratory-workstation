@@ -291,7 +291,10 @@ static void draw_meter(InstrumentState *s, double now)
         igEndDisabled();
         if (d->transport) {
             igSameLine(0, -1);
-            if (igButton("Отключить##meter", (ImVec2){0, 0})) akip_device_disconnect(d);
+            if (igButton("Отключить##meter", (ImVec2){0, 0})) {
+                thermal_stop(&s->thermal, &s->itech, &s->trace, now, "ПИД остановлен: мультиметр отключён.");
+                akip_device_disconnect(d);
+            }
         }
         if (d->connection == AKIP_ERROR || d->timeouts) igTextWrapped("%s", d->status);
     }
@@ -315,6 +318,7 @@ static void draw_meter(InstrumentState *s, double now)
         igSameLine(0, -1);
         if (d->acquiring) {
             if (igButton("Остановить", (ImVec2){0, 0})) {
+                thermal_stop(&s->thermal, &s->itech, &s->trace, now, "ПИД остановлен: опрос мультиметра завершён.");
                 if (s->poll_test.active) finish_poll_test(s);
                 else akip_device_stop(d);
             }
@@ -334,7 +338,7 @@ static void draw_meter(InstrumentState *s, double now)
     igEndChild();
 
     if (instrument_ui_card("meter_history")) {
-        igBeginDisabled(s->poll_test.active);
+        igBeginDisabled(s->poll_test.active || s->thermal.running);
         igSetNextItemWidth(200);
         igSliderFloat("Шаг опроса", &d->interval, AKIP_MIN_POLL_INTERVAL, 5.0f, "%.3f s", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         igEndDisabled();
@@ -402,7 +406,17 @@ void instrument_ui_draw(InstrumentState *s, double now)
         igPopFont();
         igSameLine(0, 24);
         if (igButton("Обновить USB-порты", (ImVec2){0, 0})) refresh_ports(s);
-        if (igBeginTabBar("instruments", 0)) {
+        if (s->thermal.running) {
+            if (igButton("Остановить ПИД и выключить выход", (ImVec2){0, 0}))
+                thermal_stop(&s->thermal, &s->itech, &s->trace, now, "ПИД остановлен оператором. Можно сохранить CSV.");
+        }
+        if (s->thermal.message) {
+            igTextWrapped("%s", s->thermal.message);
+            if (s->itech.fault) igTextWrapped("%s", s->itech.message);
+            if (igSmallButton("Скрыть сообщение##thermal")) s->thermal.message = NULL;
+        }
+        bool body_visible = igBeginChild_Str("instrument_tabs", (ImVec2){0, 0}, 0, ImGuiWindowFlags_NoBackground);
+        if (body_visible && igBeginTabBar("instruments", 0)) {
             if (igBeginTabItem("Начало работы", NULL, 0)) {
                 if (instrument_ui_card("setup")) {
                     igTextUnformatted("1. Подключите приборы по USB и включите питание.", NULL);
@@ -412,7 +426,7 @@ void instrument_ui_draw(InstrumentState *s, double now)
                     igTextWrapped("Для АКИП-1142/1 нажмите «Найти и подключить» на вкладке «Источник». Для мультиметра выберите COM-порт кабеля CP210x.");
                     igSpacing();
                     igTextUnformatted("3. Проверьте показания и переходите к опыту.", NULL);
-                    igTextWrapped("Сверьте цифры и единицы с дисплеем. Для источника заранее согласуйте пределы нагрузки с преподавателем. ПИД и вентилятор доступны в модели стенда.");
+                    igTextWrapped("Сверьте цифры и единицы с дисплеем. Выберите «Тепловой опыт» для модели, записи температуры или ПИД на реальном стенде. Согласуйте схему и пределы с преподавателем.");
                     igSeparator();
                     igTextDisabled("COM-порты в Windows: %d", s->port_count > 0 ? s->port_count : 0);
                     for (int i = 0; i < s->port_count; ++i) igBulletText("%s", s->port_labels[i]);
@@ -438,6 +452,7 @@ void instrument_ui_draw(InstrumentState *s, double now)
             s->open_demo = false;
             igEndTabBar();
         }
+        igEndChild();
     }
     igEnd();
 }

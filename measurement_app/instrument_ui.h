@@ -5,6 +5,14 @@
 #include "gpd_device.h"
 #include "itech_device.h"
 #include "lab_experiment.h"
+#include "thermal_control.h"
+
+#define SOURCE_HISTORY 128
+
+typedef struct {
+    double time, voltage, current;
+    ItechMode mode;
+} SourceSample;
 
 typedef struct {
     bool active;
@@ -32,8 +40,14 @@ typedef struct {
     LabLimits limits, demo_limits;
     LabModel model;
     LabTrace trace;
+    ThermalSettings thermal_settings;
+    ThermalRun thermal;
+    bool thermal_wiring, thermal_protection;
+    int experiment_kind;
+    SourceSample source_history[SOURCE_HISTORY];
+    unsigned source_history_start, source_history_count;
     float target, fan, fan_max;
-    bool demo_output, demo_pid, real_trace;
+    bool demo_output, demo_pid;
     double model_at, next_record;
     unsigned trace_received;
     char trace_path[260], trace_message[120];

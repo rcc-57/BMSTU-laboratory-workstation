@@ -8,12 +8,15 @@
 typedef struct {
     double time, temperature, resistance, voltage, current, target, fan, fan_max;
     bool has_resistance;
+    bool has_source;
+    double fan_current;
 } LabTracePoint;
 
 typedef struct {
     LabTracePoint samples[LAB_TRACE_CAPACITY];
     unsigned count;
     bool recording, simulated;
+    bool has_source;
     double start;
 } LabTrace;
 
