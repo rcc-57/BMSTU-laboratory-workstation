@@ -135,6 +135,9 @@ bool akip_decode(const uint8_t *data, size_t size, AkipReading *r)
     if (!r->overload && !decimal(r->value[0], &number)) return false;
     r->numeric = !r->overload && known;
     r->si_value = number * factor;
+    if (r->function == 10 && r->range[1] == 0)
+        r->rtd_resistance_valid = decimal(r->value[1], &r->rtd_resistance) &&
+                                  r->rtd_resistance > 0;
     return true;
 }
 

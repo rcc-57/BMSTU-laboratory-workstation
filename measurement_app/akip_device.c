@@ -100,6 +100,28 @@ void akip_device_clear_history(AkipDevice *d)
     d->history_unit[0] = '\0';
 }
 
+static void set_temperature_unit(AkipReading *reading, int unit)
+{
+    if (reading->function != 6 && reading->function != 10) return;
+    const char *name = unit == 1 ? "deg C" : unit == 2 ? "deg F" : "deg (see meter)";
+    snprintf(reading->unit, sizeof(reading->unit), "%s", name);
+    snprintf(reading->si_unit, sizeof(reading->si_unit), "%s", unit ? "deg C" : "");
+    reading->numeric = unit != 0 && !reading->overload;
+    if (reading->numeric) {
+        double value = strtod(reading->value[0], NULL);
+        reading->si_value = unit == 2 ? (value - 32) * 5 / 9 : value;
+    }
+}
+
+void akip_device_set_temperature_unit(AkipDevice *d, int unit)
+{
+    if (unit < 0 || unit > 2 || unit == d->temperature_unit) return;
+    d->temperature_unit = unit;
+    if (d->history_function == 6 || d->history_function == 10)
+        akip_device_clear_history(d);
+    if (d->has_reading) set_temperature_unit(&d->reading, unit);
+}
+
 static bool send_command(AkipDevice *d, AkipCommand command, double now)
 {
     Transport *t = d->transport;
@@ -189,7 +211,7 @@ bool akip_device_connect(AkipDevice *d, const char *port, bool cr_only, double n
     d->cr_only = cr_only;
     d->connection = AKIP_CONNECTING;
     d->has_reading = false;
-    d->received = d->rejected = d->timeouts = 0;
+    d->received = d->rejected = d->timeouts = d->missed = 0;
     d->received_bytes = 0;
     d->break_before_next = false;
     d->tx_hex[0] = d->rx_hex[0] = '\0';
@@ -225,14 +247,15 @@ static void accept_event(AkipDevice *d, const AkipEvent *e, double now)
         log_message(d, "RX ACK: %s. Read once to verify measurements against the meter.", d->rx_hex);
     } else if (e->kind == AKIP_READING && d->pending_command == AKIP_COMMAND_READ) {
         d->connection = AKIP_ONLINE;
-        if (d->history_function != e->reading.function ||
-            strcmp(d->history_unit, e->reading.si_unit) != 0) {
-            akip_device_clear_history(d);
-            d->history_function = e->reading.function;
-            snprintf(d->history_unit, sizeof(d->history_unit), "%s", e->reading.si_unit);
-            log_message(d, "Mode changed: %s; chart starts a new series.", e->reading.mode);
-        }
         d->reading = e->reading;
+        set_temperature_unit(&d->reading, d->temperature_unit);
+        if (d->history_function != d->reading.function ||
+            strcmp(d->history_unit, d->reading.si_unit) != 0) {
+            akip_device_clear_history(d);
+            d->history_function = d->reading.function;
+            snprintf(d->history_unit, sizeof(d->history_unit), "%s", d->reading.si_unit);
+            log_message(d, "Mode changed: %s; chart starts a new series.", d->reading.mode);
+        }
         d->has_reading = true;
         d->last_read_time = now;
         ++d->received;
@@ -333,6 +356,7 @@ void akip_device_tick(AkipDevice *d, double now)
         }
         if (periodic_timeout) {
             const unsigned max_timeouts = 3;
+            ++d->missed;
             add_sample(d, now, false, 0);
             d->break_before_next = false;
             if (!d->acquiring || d->timeouts < max_timeouts) {

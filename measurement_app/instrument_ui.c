@@ -1,17 +1,144 @@
 #define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
 #include "cimgui.h"
 #include "instrument_ui.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static void refresh_ports(InstrumentState *s)
+{
+    s->port_count = akip_device_ports(s->ports, s->port_labels);
+    bool meter_present = false, source_present = false;
+    for (int i = 0; i < s->port_count; ++i) {
+        meter_present |= !strcmp(s->port, s->ports[i]);
+        source_present |= !strcmp(s->source_port, s->ports[i]);
+    }
+    if (!meter_present && !s->device.transport) s->port[0] = 0;
+    if (!source_present && !s->source.port) s->source_port[0] = 0;
+    int candidate = -1;
+    for (int i = 0; i < s->port_count; ++i) {
+        if (!strstr(s->port_labels[i], "CP210x")) continue;
+        if (candidate >= 0) { candidate = -1; break; }
+        candidate = i;
+    }
+    if (candidate >= 0 && !s->port[0] && !s->device.transport)
+        snprintf(s->port, sizeof(s->port), "%s", s->ports[candidate]);
+    if (s->port_count == 2 && s->port[0] && !s->source_port[0]) {
+        for (int i = 0; i < s->port_count; ++i)
+            if (strcmp(s->port, s->ports[i])) snprintf(s->source_port, sizeof(s->source_port), "%s", s->ports[i]);
+    }
+}
+
+void instrument_ui_style(void)
+{
+    ImGuiStyle *style = igGetStyle();
+    style->WindowPadding = (ImVec2){20, 17};
+    style->FramePadding = (ImVec2){10, 7};
+    style->ItemSpacing = (ImVec2){10, 9};
+    style->ChildRounding = 14;
+    style->FrameRounding = 7;
+    style->TabRounding = 8;
+    style->ChildBorderSize = 1;
+    style->Colors[ImGuiCol_WindowBg] = (ImVec4){0.055f, 0.075f, 0.10f, 1};
+    style->Colors[ImGuiCol_ChildBg] = (ImVec4){0.085f, 0.115f, 0.15f, 1};
+    style->Colors[ImGuiCol_Border] = (ImVec4){0.19f, 0.25f, 0.32f, 0.75f};
+    style->Colors[ImGuiCol_Text] = (ImVec4){0.90f, 0.94f, 0.98f, 1};
+    style->Colors[ImGuiCol_TextDisabled] = (ImVec4){0.61f, 0.70f, 0.78f, 1};
+    style->Colors[ImGuiCol_FrameBg] = (ImVec4){0.13f, 0.18f, 0.24f, 1};
+    style->Colors[ImGuiCol_Button] = (ImVec4){0.16f, 0.30f, 0.44f, 1};
+    style->Colors[ImGuiCol_PlotLines] = (ImVec4){0.42f, 0.77f, 0.97f, 1};
+}
 
 void instrument_ui_init(InstrumentState *s)
 {
     memset(s, 0, sizeof(*s));
     akip_device_init(&s->device);
-    s->port_count = akip_device_ports(s->ports, s->port_labels);
-    s->port_index = -1; /* Explicit selection avoids defaulting to another device. */
+    refresh_ports(s);
     snprintf(s->export_path, sizeof(s->export_path), "measurement_history.csv");
+    snprintf(s->trace_path, sizeof(s->trace_path), "thermal_experiment.csv");
     s->auto_scroll = true;
+    s->demo_limits = (LabLimits){22, 1.6, 24, 2, 32};
+    s->target = 45;
+    s->fan_max = 6;
+    lab_model_reset(&s->model);
+}
+
+bool instrument_ui_card(const char *id)
+{
+    return igBeginChild_Str(id, (ImVec2){0, 0}, ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                            ImGuiWindowFlags_NoScrollbar);
+}
+
+void instrument_ui_port_picker(const InstrumentState *s, const char *id, char port[16], const char *exclude)
+{
+    igSetNextItemWidth(340);
+    const char *preview = port[0] ? port : "Выберите COM-порт";
+    for (int i = 0; i < s->port_count; ++i)
+        if (!strcmp(port, s->ports[i])) preview = s->port_labels[i];
+    if (igBeginCombo(id, preview, ImGuiComboFlags_None)) {
+        for (int i = 0; i < s->port_count; ++i) {
+            if (exclude && !strcmp(s->ports[i], exclude)) continue;
+            bool selected = !strcmp(port, s->ports[i]);
+            if (igSelectable_Bool(s->port_labels[i], selected, 0, (ImVec2){0, 0}))
+                snprintf(port, 16, "%s", s->ports[i]);
+            if (selected) igSetItemDefaultFocus();
+        }
+        if (s->port_count <= 0) igTextDisabled("Порты не найдены");
+        igEndCombo();
+    }
+}
+
+static const float poll_steps[] = {0.40f, 0.25f, 0.15f, 0.10f, 0.075f, AKIP_MIN_POLL_INTERVAL};
+
+static void finish_poll_test(InstrumentState *s)
+{
+    PollTest *test = &s->poll_test;
+    s->device.interval = test->saved_interval;
+    akip_device_stop(&s->device);
+    test->active = false;
+}
+
+static void start_poll_stage(InstrumentState *s, double now)
+{
+    PollTest *test = &s->poll_test;
+    AkipDevice *d = &s->device;
+    d->interval = poll_steps[test->stage];
+    d->next_read = now + d->interval;
+    test->received = d->received;
+    test->missed = d->missed;
+    test->rejected = d->rejected;
+    test->started = now;
+}
+
+void instrument_ui_tick(InstrumentState *s, double now)
+{
+    AkipDevice *d = &s->device;
+    PollTest *test = &s->poll_test;
+    if (test->active) {
+        unsigned count = d->received - test->received;
+        if (count == 1) test->first = d->last_read_time;
+        bool failed = !d->acquiring || d->missed != test->missed ||
+                      d->rejected != test->rejected || now - test->started > 9;
+        if (count >= 18 || failed) {
+            if (!failed) {
+                double period = (d->last_read_time - test->first) / (count - 1);
+                if (period <= d->interval * 1.25 + 0.015)
+                    test->best_period = test->best_period > 0 ? fmin(period, test->best_period) : period;
+            }
+            if (!d->acquiring || ++test->stage == sizeof(poll_steps) / sizeof(poll_steps[0])) {
+                if (test->best_period > 0) {
+                    snprintf(test->result, sizeof(test->result), "Измерено %.3f с  /  %.2f Гц", test->best_period, 1 / test->best_period);
+                } else {
+                    snprintf(test->result, sizeof(test->result), "Устойчивого шага в этом прогоне нет");
+                }
+                finish_poll_test(s);
+            } else {
+                if (d->pending_command == AKIP_COMMAND_NONE) start_poll_stage(s, now);
+                else --test->stage;
+            }
+        }
+    }
+    lab_ui_tick(s, now);
 }
 
 static AkipSample sample_at(const AkipDevice *d, size_t index)
@@ -36,9 +163,9 @@ static void copy_diagnostics(const InstrumentState *s)
 
 static void measurement_history(AkipDevice *d)
 {
-    igSeparatorText("Measurement history");
-    igText("%zu / %d history entries. Numeric trace in %s; X = seconds.",
-           d->history_count, AKIP_HISTORY, d->history_unit[0] ? d->history_unit : "known units only");
+    igSeparatorText("График измерений");
+    igText("%zu / %d отсчётов · %s · ось X в секундах",
+           d->history_count, AKIP_HISTORY, d->history_unit[0] ? d->history_unit : "единица появится после отсчёта");
     if (igBeginChild_Str("history", (ImVec2){0, 190}, ImGuiChildFlags_Borders, 0)) {
         ImVec2 origin = igGetCursorScreenPos(), size = igGetContentRegionAvail();
         ImVec2 top = {origin.x + 76, origin.y + 16};
@@ -56,7 +183,7 @@ static void measurement_history(AkipDevice *d)
             ++valid;
         }
         if (!valid) {
-            igTextDisabled("No numeric measurement history");
+            igTextDisabled("Ожидание числовых отсчётов");
         } else if (bottom.x > top.x && bottom.y > top.y) {
             double span = max - min;
             double pad = span > 0 ? span * 0.1 : (min < 0 ? -min : min) * 0.01 + 1e-9;
@@ -73,9 +200,9 @@ static void measurement_history(AkipDevice *d)
                     top.x + (float)((sample.time - first) / duration) * (bottom.x - top.x),
                     bottom.y - (float)((sample.value - min) / (max - min)) * (bottom.y - top.y)
                 };
-                if (previous_valid) ImDrawList_AddLine(draw, previous, point, 0xFF80D080u, 1.5f);
+                if (previous_valid) ImDrawList_AddLine(draw, previous, point, 0xFFF7C46Bu, 1.5f);
                 ImDrawList_AddRectFilled(draw, (ImVec2){point.x - 2, point.y - 2},
-                                        (ImVec2){point.x + 2, point.y + 2}, 0xFF80D080u, 0, 0);
+                                        (ImVec2){point.x + 2, point.y + 2}, 0xFFF7C46Bu, 0, 0);
                 previous = point; previous_valid = true;
             }
             char label[48];
@@ -89,7 +216,7 @@ static void measurement_history(AkipDevice *d)
         igDummy(size);
     }
     igEndChild();
-    if (igButton("Clear history", (ImVec2){0, 0})) akip_device_clear_history(d);
+    if (igButton("Очистить график", (ImVec2){0, 0})) akip_device_clear_history(d);
 }
 
 static bool begin_instrument_view(const char *title)
@@ -133,110 +260,173 @@ void instrument_ui_draw_comparison(AkipDevice *d, const char *port, double now)
     igEnd();
 }
 
-void instrument_ui_draw(InstrumentState *s, double now)
+static void draw_meter(InstrumentState *s, double now)
 {
     AkipDevice *d = &s->device;
-    if (begin_instrument_view("Measurement Instrument Control")) {
-        igTextUnformatted("Measurement Instrument Control", NULL);
-        const char *instruments[] = {"AKIP-2205 Digital Multimeter"};
-        igSetNextItemWidth(320);
-        igCombo_Str_arr("Instrument", &s->instrument_index, instruments, 1, -1);
-        igTextWrapped("Connection: %s", d->status);
-
+    if (instrument_ui_card("meter_connection")) {
+        igTextUnformatted("АКИП-2205", NULL);
+        if (d->connection == AKIP_ONLINE)
+            igTextColored((ImVec4){0.50f, 0.86f, 0.73f, 1}, "%s · Связь подтверждена по DMMVIEW_G", s->port);
+        else if (d->connection == AKIP_CONNECTING)
+            igTextDisabled("%s · Запрос связи", s->port);
+        else igTextDisabled("Подключите штатный USB-кабель и включите мультиметр.");
         igBeginDisabled(d->transport != NULL);
-        if (s->port_count > 0) {
-            const char *names[AKIP_PORTS];
-            for (int i = 0; i < s->port_count; ++i) names[i] = s->port_labels[i];
-            igSetNextItemWidth(450);
-            if (igCombo_Str_arr("Available COM ports", &s->port_index, names, s->port_count, -1))
-                snprintf(s->port, sizeof(s->port), "%s", s->ports[s->port_index]);
-        } else igTextDisabled("No COM ports found; check Windows Device Manager.");
+        instrument_ui_port_picker(s, "##dmm-port", s->port, s->source.port ? s->source_port : NULL);
         igSameLine(0, -1);
-        if (igButton("Refresh ports", (ImVec2){0, 0})) {
-            s->port_count = akip_device_ports(s->ports, s->port_labels);
-            s->port_index = -1;
-            for (int i = 0; i < s->port_count; ++i)
-                if (strcmp(s->ports[i], s->port) == 0) s->port_index = i;
-        }
-        igSetNextItemWidth(160);
-        igInputText("Port", s->port, sizeof(s->port), 0, NULL, NULL);
-        igSameLine(0, -1);
-        const char *endings[] = {"CRLF (default)", "CR (compatibility)"};
-        igSetNextItemWidth(190);
-        igCombo_Str_arr("Command ending", &s->terminator_index, endings, 2, -1);
-        igBeginDisabled(s->port[0] == '\0');
-        if (igButton("Connect", (ImVec2){0, 0}))
+        igBeginDisabled(!s->port[0] || (s->source.port && !strcmp(s->port, s->source_port)));
+        if (igButton("Подключить##meter", (ImVec2){0, 0}))
             akip_device_connect(d, s->port, s->terminator_index == 1, now);
         igEndDisabled();
         igEndDisabled();
-        igSameLine(0, -1);
-        igBeginDisabled(d->transport == NULL);
-        if (igButton("Disconnect", (ImVec2){0, 0})) akip_device_disconnect(d);
-        igEndDisabled();
-        igTextDisabled("9600 baud, 8N1, no flow control. Only the selected port is opened.");
-        igTextDisabled("Wired AKIP-2205: select CP210x USB to UART Bridge. Pair software is for wireless only.");
+        if (d->transport) {
+            igSameLine(0, -1);
+            if (igButton("Отключить##meter", (ImVec2){0, 0})) akip_device_disconnect(d);
+        }
+        if (d->connection == AKIP_ERROR || d->timeouts) igTextWrapped("%s", d->status);
+    }
+    igEndChild();
 
-        igSeparatorText("Measurement");
-        if (d->has_reading) {
-            igText("Mode: %s (code %02d, range %d)", d->reading.mode, d->reading.function, d->reading.range[0]);
-            igText("Value: %s   Unit: %s", d->reading.overload ? "OL / overrange" : d->reading.value[0], d->reading.unit);
-            igText("Last response: %.1f s ago; %s", now - d->last_read_time,
-                   d->connection != AKIP_ONLINE || !d->acquiring ? "retained reading" : "acquisition active");
-            if (!d->reading.numeric && !d->reading.overload)
-                igTextWrapped("Unit encoding is ambiguous in the PDF; verify on the meter. No numeric point is plotted.");
-        } else igTextUnformatted("No data. Connect, then press Read once or Start acquisition.", NULL);
-        igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command != 0 || d->acquiring);
-        if (igButton("Read once", (ImVec2){0, 0})) akip_device_read_once(d, now);
-        igSameLine(0, -1);
-        if (igButton("Start acquisition", (ImVec2){0, 0})) akip_device_start(d, now);
-        igSameLine(0, -1);
-        if (igButton("Reset instrument", (ImVec2){0, 0})) igOpenPopup_Str("Confirm instrument reset", 0);
+    if (instrument_ui_card("meter_reading")) {
+        igTextDisabled("Основной дисплей прибора");
+        bool fresh = d->has_reading && d->connection == AKIP_ONLINE && !d->timeouts;
+        igPushFont(NULL, 47);
+        igText("%s", fresh ? (d->reading.overload ? "OL" : d->reading.value[0]) : "—");
+        igPopFont();
+        if (fresh && !d->reading.overload) {
+            igSameLine(0, 14);
+            igText("%s", d->reading.unit);
+        }
+        if (fresh) igTextDisabled("%s · %u отсчётов · %.1f с назад", d->reading.mode, d->received, now - d->last_read_time);
+        else igTextDisabled("Выберите R, T, U или I на приборе и запустите измерение.");
+        igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command != AKIP_COMMAND_NONE || d->acquiring);
+        if (igButton("Один отсчёт", (ImVec2){0, 0})) akip_device_read_once(d, now);
         igEndDisabled();
         igSameLine(0, -1);
-        igBeginDisabled(!d->acquiring);
-        if (igButton("Stop acquisition", (ImVec2){0, 0})) akip_device_stop(d);
+        if (d->acquiring) {
+            if (igButton("Остановить", (ImVec2){0, 0})) {
+                if (s->poll_test.active) finish_poll_test(s);
+                else akip_device_stop(d);
+            }
+        } else {
+            igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command != AKIP_COMMAND_NONE);
+            if (igButton("Начать опрос", (ImVec2){0, 0})) akip_device_start(d, now);
+            igEndDisabled();
+        }
+        const char *units[] = {"Не выбрана", "°C", "°F"};
+        igSetNextItemWidth(135);
+        int unit = d->temperature_unit;
+        igBeginDisabled(s->trace.recording && !s->trace.simulated);
+        if (igCombo_Str_arr("Единица T на дисплее", &unit, units, 3, -1))
+            akip_device_set_temperature_unit(d, unit);
         igEndDisabled();
-        if (igBeginPopupModal("Confirm instrument reset", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-            igTextWrapped("RST is documented as equivalent to powering on the meter.\n"
-                          "Old GUI readings/history will be cleared. Observe the actual meter.");
-            igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command || d->acquiring);
-            if (igButton("Send RST", (ImVec2){0, 0})) {
+    }
+    igEndChild();
+
+    if (instrument_ui_card("meter_history")) {
+        igBeginDisabled(s->poll_test.active);
+        igSetNextItemWidth(200);
+        igSliderFloat("Шаг опроса", &d->interval, AKIP_MIN_POLL_INTERVAL, 5.0f, "%.3f s", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        igEndDisabled();
+        igSameLine(0, -1);
+        igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command != AKIP_COMMAND_NONE || d->acquiring);
+        if (igButton("Проверить минимальный шаг", (ImVec2){0, 0})) {
+            s->poll_test = (PollTest){.active = true, .saved_interval = d->interval};
+            akip_device_start(d, now);
+            start_poll_stage(s, now);
+        }
+        igEndDisabled();
+        if (s->poll_test.active) igTextDisabled("Проверяется шаг %.3f с · этап %u из 6", (double)d->interval, s->poll_test.stage + 1);
+        if (s->poll_test.result[0]) igTextUnformatted(s->poll_test.result, NULL);
+        measurement_history(d);
+        igSetNextItemWidth(260);
+        igInputText("##meter-csv", s->export_path, sizeof(s->export_path), 0, NULL, NULL);
+        igSameLine(0, -1);
+        igBeginDisabled(!d->history_count || !s->export_path[0]);
+        if (igButton("Сохранить CSV##meter", (ImVec2){0, 0}))
+            snprintf(s->export_message, sizeof(s->export_message), "%s", akip_device_export(d, s->export_path)
+                     ? "CSV сохранён" : "Выберите новое имя и доступную папку");
+        igEndDisabled();
+        if (s->export_message[0]) igTextDisabled("%s", s->export_message);
+    }
+    igEndChild();
+
+    if (igCollapsingHeader_TreeNodeFlags("Диагностика мультиметра", 0)) {
+        const char *endings[] = {"CRLF", "CR"};
+        igSetNextItemWidth(120);
+        igBeginDisabled(d->transport != NULL);
+        igCombo_Str_arr("Окончание команды", &s->terminator_index, endings, 2, -1);
+        igEndDisabled();
+        igTextWrapped("%s", d->status);
+        igText("RX: %llu байт  ·  Пропуски: %u  ·  Ошибочные кадры: %u",
+               d->received_bytes, d->missed, d->rejected);
+        if (igButton("Копировать журнал", (ImVec2){0, 0})) copy_diagnostics(s);
+        igSameLine(0, -1);
+        igBeginDisabled(d->connection != AKIP_ONLINE || d->pending_command || d->acquiring);
+        if (igButton("Сброс прибора…", (ImVec2){0, 0})) igOpenPopup_Str("Сброс мультиметра", 0);
+        igEndDisabled();
+        if (igBeginPopupModal("Сброс мультиметра", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+            igTextUnformatted("Снимите щупы с нагрузки. Сброс очистит график.", NULL);
+            if (igButton("Отправить RST", (ImVec2){0, 0})) {
                 akip_device_reset(d, now);
                 igCloseCurrentPopup();
             }
-            igEndDisabled();
             igSameLine(0, -1);
-            if (igButton("Cancel", (ImVec2){0, 0})) igCloseCurrentPopup();
+            if (igButton("Отмена", (ImVec2){0, 0})) igCloseCurrentPopup();
             igEndPopup();
         }
-        igSetNextItemWidth(220);
-        igSliderFloat("Polling interval", &d->interval, 0.4f, 5.0f, "%.2f s", 0);
-        igTextDisabled("Change measurement mode/range with the meter's front-panel controls.");
-
-        measurement_history(d);
-        igSetNextItemWidth(320);
-        igInputText("CSV path (new file)", s->export_path, sizeof(s->export_path), 0, NULL, NULL);
-        igSameLine(0, -1);
-        igBeginDisabled(d->history_count == 0 || s->export_path[0] == '\0');
-        if (igButton("Export CSV", (ImVec2){0, 0})) akip_device_export(d, s->export_path);
-        igEndDisabled();
-
-        igSeparatorText("Log / diagnostics");
-        igText("Measurements: %u; RX bytes: %llu; invalid/unexpected: %u; request: %s", d->received, d->received_bytes, d->rejected,
-               d->pending_command == AKIP_COMMAND_ONLINE ? "ONL pending" :
-               d->pending_command == AKIP_COMMAND_READ ? "RD? pending" :
-               d->pending_command == AKIP_COMMAND_RESET ? "RST pending" : "idle");
-        igTextWrapped("Last TX hex: %s", d->tx_hex[0] ? d->tx_hex : "--");
-        igTextWrapped("Last RX hex (frame/chunk, may be truncated): %s", d->rx_hex[0] ? d->rx_hex : "--");
-        igCheckbox("Auto-scroll log", &s->auto_scroll);
-        igSameLine(0, -1);
-        if (igButton("Copy diagnostics", (ImVec2){0, 0})) copy_diagnostics(s);
-        if (igBeginChild_Str("log", (ImVec2){0, 100}, ImGuiChildFlags_Borders, 0)) {
+        if (igBeginChild_Str("log", (ImVec2){0, 145}, ImGuiChildFlags_Borders, 0)) {
             for (size_t i = 0; i < d->log_count; ++i)
                 igTextWrapped("%s", d->log[(d->log_start + i) % AKIP_LOG_LINES]);
             if (s->auto_scroll) igSetScrollHereY(1.0f);
         }
         igEndChild();
+    }
+}
+
+void instrument_ui_draw(InstrumentState *s, double now)
+{
+    if (begin_instrument_view("Лабораторный стенд")) {
+        igPushFont(NULL, 31);
+        igTextUnformatted("Лабораторный стенд", NULL);
+        igPopFont();
+        igSameLine(0, 24);
+        if (igButton("Обновить USB-порты", (ImVec2){0, 0})) refresh_ports(s);
+        if (igBeginTabBar("instruments", 0)) {
+            if (igBeginTabItem("Начало работы", NULL, 0)) {
+                if (instrument_ui_card("setup")) {
+                    igTextUnformatted("1. Подключите приборы по USB и включите питание.", NULL);
+                    igTextWrapped("Для мультиметра используйте штатный кабель и заземлённый ПК. Для источника подключите задний USB и оставьте выход выключенным.");
+                    igSpacing();
+                    igTextUnformatted("2. Найдите приборы на вкладках «Мультиметр» и «Источник».", NULL);
+                    igTextWrapped("Для АКИП-1142/1 нажмите «Найти и подключить» на вкладке «Источник». Для мультиметра выберите COM-порт кабеля CP210x.");
+                    igSpacing();
+                    igTextUnformatted("3. Проверьте показания и переходите к опыту.", NULL);
+                    igTextWrapped("Сверьте цифры и единицы с дисплеем. Для источника заранее согласуйте пределы нагрузки с преподавателем. ПИД и вентилятор доступны в модели стенда.");
+                    igSeparator();
+                    igTextDisabled("COM-порты в Windows: %d", s->port_count > 0 ? s->port_count : 0);
+                    for (int i = 0; i < s->port_count; ++i) igBulletText("%s", s->port_labels[i]);
+                }
+                igEndChild();
+                igEndTabItem();
+            }
+            if (igBeginTabItem("Мультиметр", NULL, 0)) {
+                draw_meter(s, now);
+                igEndTabItem();
+            }
+            ImGuiTabItemFlags source_flags = s->open_source ? ImGuiTabItemFlags_SetSelected : 0;
+            if (igBeginTabItem("Источник", NULL, source_flags)) {
+                lab_ui_draw_source(s, now);
+                igEndTabItem();
+            }
+            s->open_source = false;
+            ImGuiTabItemFlags experiment_flags = s->open_demo ? ImGuiTabItemFlags_SetSelected : 0;
+            if (igBeginTabItem("Тепловой опыт", NULL, experiment_flags)) {
+                lab_ui_draw_experiment(s, now);
+                igEndTabItem();
+            }
+            s->open_demo = false;
+            igEndTabBar();
+        }
     }
     igEnd();
 }

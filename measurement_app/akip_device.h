@@ -6,6 +6,7 @@
 #define AKIP_HISTORY 1024
 #define AKIP_LOG_LINES 64
 #define AKIP_PORTS 128
+#define AKIP_MIN_POLL_INTERVAL 0.05f
 
 typedef enum { AKIP_DISCONNECTED, AKIP_CONNECTING, AKIP_ONLINE, AKIP_RESETTING, AKIP_ERROR } AkipConnection;
 typedef struct {
@@ -19,8 +20,10 @@ typedef struct {
     bool acquiring, has_reading, cr_only, break_before_next;
     AkipCommand pending_command;
     float interval;
+    /* Confirmed on the front panel. The temperature unit flag is undocumented. */
+    int temperature_unit; /* 0 unknown, 1 Celsius, 2 Fahrenheit */
     double deadline, next_read, last_read_time;
-    unsigned timeouts, received, rejected;
+    unsigned timeouts, received, rejected, missed;
     unsigned long long received_bytes;
     AkipReading reading;
     AkipSample history[AKIP_HISTORY];
@@ -41,6 +44,7 @@ bool akip_device_reset(AkipDevice *device, double now);
 void akip_device_start(AkipDevice *device, double now);
 void akip_device_stop(AkipDevice *device);
 void akip_device_clear_history(AkipDevice *device);
+void akip_device_set_temperature_unit(AkipDevice *device, int unit);
 bool akip_device_export(AkipDevice *device, const char *path);
 /* Lists existing COM names without opening or probing any of them. */
 int akip_device_ports(char ports[AKIP_PORTS][16], char labels[AKIP_PORTS][192]);

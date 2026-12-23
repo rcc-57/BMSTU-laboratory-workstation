@@ -15,6 +15,8 @@ typedef struct {
     bool overload;
     bool numeric; /* false if the unit/range is ambiguous in the supplied PDF */
     double si_value;
+    bool rtd_resistance_valid;
+    double rtd_resistance;
 } AkipReading;
 
 typedef enum { AKIP_ACK, AKIP_NAK, AKIP_READING, AKIP_INVALID } AkipEventKind;

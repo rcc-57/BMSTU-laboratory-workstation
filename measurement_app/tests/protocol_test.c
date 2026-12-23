@@ -65,6 +65,12 @@ int main(void)
     CHECK(akip_decode(data, 26, &reading) && reading.overload && !reading.numeric);
     payload(data, 6, 0, "+023.45");
     CHECK(akip_decode(data, 26, &reading) && !reading.numeric);
+    payload(data, 10, 0, "+023.45");
+    memcpy(data + 11, "+109.15", 7);
+    CHECK(akip_decode(data, 26, &reading) && reading.rtd_resistance_valid);
+    CHECK(fabs(reading.rtd_resistance - 109.15) < 1e-10);
+    memcpy(data + 11, "+FFFFFF", 7);
+    CHECK(akip_decode(data, 26, &reading) && !reading.rtd_resistance_valid);
     payload(data, 11, 5, "+123.45");
     CHECK(akip_decode(data, 26, &reading) && !reading.numeric);
     payload(data, 11, 2, "+123.45");
