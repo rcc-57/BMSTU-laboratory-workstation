@@ -1,4 +1,4 @@
-"""Build the offline report and a source snapshot from the same package as the EXE."""
+"""Build the offline manual and the source archive."""
 import base64
 import html
 import os
@@ -20,13 +20,13 @@ app = Path(__file__).resolve().parents[1]
 root = app.parent
 output, glfw = (Path(arg).resolve() for arg in sys.argv[1:])
 chapters = {
-    'START_HERE': 'Состав комплекта',
-    'GUI': 'Интерфейс оператора',
-    'LAB_GUIDE': 'Практическая работа',
+    'START_HERE': 'Быстрый запуск',
+    'GUI': 'Графический интерфейс',
+    'LAB_GUIDE': 'Эксплуатация стенда',
     'ALGORITHM': 'Алгоритм',
     'LIBRARIES': 'Библиотеки',
     'INSTRUMENT_FUNCTIONS': 'Справочник функций',
-    'README_how_to_start': 'Сборка и проверка',
+    'README_how_to_start': 'Сборка и диагностика',
     next(app.glob("AKIP*.md")).stem: 'Приложение · листинг C',
 }
 if set(chapters) != {p.stem for p in app.glob('*.md')}:
@@ -55,7 +55,7 @@ for key in chapters:
 def create_html():
     css=(app/'docs/print.css').read_text(encoding='utf-8')
     parts=['<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
-           '<title>Лабораторный стенд · руководство и справочник</title><style>',css,'</style>',
+           '<title>Лабораторный стенд · руководство по эксплуатации и технический справочник</title><style>',css,'</style>',
            '<body><nav><b>Лабораторный стенд</b>']
     for i,(key,title) in enumerate(chapters.items(),1):
         parts.append(f'<a href="#{key}">{i:02}　{title}</a>')
@@ -161,8 +161,10 @@ def word_table(doc,node):
 
 def create_docx():
     doc=Document()
-    doc.core_properties.title='Лабораторный стенд · руководство и справочник'
-    doc.core_properties.author='Лабораторный стенд'
+    doc.core_properties.title='Лабораторный стенд · руководство по эксплуатации и технический справочник'
+    doc.core_properties.author=''
+    doc.core_properties.last_modified_by=''
+    doc.core_properties.comments=''
     sec=doc.sections[0]
     sec.page_width,sec.page_height=Mm(210),Mm(297)
     sec.left_margin,sec.right_margin=Mm(17),Mm(17)

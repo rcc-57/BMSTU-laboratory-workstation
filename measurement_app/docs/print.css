@@ -42,6 +42,13 @@ pre code{font-size:1em;padding:0;background:transparent}
  body{font:10.3pt/1.41 "Segoe UI",Arial,sans-serif;-webkit-print-color-adjust:exact}
  nav{display:none}
  section+section{break-before:page}
+ #START_HERE{font-size:9.75pt;line-height:1.32}
+ #START_HERE table{font-size:9.1pt}
+ #START_HERE th,#START_HERE td{padding:3pt 5pt}
+ #START_HERE h2{margin:10pt 0 5pt}
+ #START_HERE li{margin-top:3pt}
+ #ALGORITHM{line-height:1.37}
+ #ALGORITHM li{margin-top:4pt}
  h1{font-size:23pt;margin:6pt 0 11pt}
  h2{font-size:14pt;margin:14pt 0 7pt}
  h3{margin:10pt 0 4pt}

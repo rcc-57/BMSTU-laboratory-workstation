@@ -94,7 +94,7 @@ def generate():
             fields = ", ".join(tag(n) + " — " + v.strip() for n,v in zip(names,inputs.split(';')))
             signature = tag(f"{ret} {name}({args})")
             caller = callers(module,name,ret.startswith('static '))
-            info = f"{purpose}. **Параметры** {fields or 'отсутствуют'}. **Результат** {output}. **Кто вызывает** {caller}."
+            info = f"{purpose}. **Параметры** {fields or 'отсутствуют'}. **Результат** {output}. **Вызов из** {caller}."
             lines.append(f"| {signature} | {info} |")
     return '\n'.join(lines)+'\n'
 
